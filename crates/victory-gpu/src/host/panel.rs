@@ -586,7 +586,8 @@ fn paint_hud(s: &Snapshot) -> Canvas {
     c.text(val_x, 176, 2, WHITE, &trunc(&gpu_line, max_chars));
 
     // VRAM
-    c.text(14, 196, 2, LABEL, "VRAM");
+    // (On an integrated GPU the card's memory is the PC's: no VRAM of its own.)
+    c.text(14, 196, 2, LABEL, if crate::host::architecture().uma { "UMA" } else { "VRAM" });
     let vram_col = if s.vram_budget_gb > 0.0 && s.vram_used_gb / s.vram_budget_gb >= 0.92 {
         ORANGE
     } else {

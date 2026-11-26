@@ -78,6 +78,60 @@ unsafe impl Sync for Host {}
 /// In parts, a thread always in the same one: the list threads and those of
 /// the heaps' records retire some 10,000 views a frame, and stood 12 ms a frame
 /// for one lock of them all (run city1).
+/// How the host device's memory is laid out (`D3D12_FEATURE_ARCHITECTURE1`),
+/// asked once when the device is made.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Architecture {
+    /// The card and the CPU use the same memory (an integrated GPU: APUs,
+    /// Strix Halo, the console itself).
+    pub(crate) uma: bool,
+    /// UMA with caches the card and the CPU keep coherent: memory the CPU
+    /// writes through its cache is read right by the card.
+    pub(crate) cache_coherent_uma: bool,
+}
+
+static ARCHITECTURE: OnceLock<Architecture> = OnceLock::new();
+
+impl Architecture {
+    fn query(device: &ID3D12Device) -> Self {
+        let mut data = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
+        // SAFETY: a feature structure of the requested type and size.
+        let ok = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_ARCHITECTURE1,
+                (&raw mut data).cast(),
+                size_of_val(&data) as u32,
+            )
+        }
+        .is_ok();
+        if !ok {
+            return Self::default();
+        }
+        Self { uma: data.UMA.as_bool(), cache_coherent_uma: data.CacheCoherentUMA.as_bool() }
+    }
+}
+
+/// Whether this process runs under Wine (or Proton): ntdll then exports
+/// `wine_get_version`. There `D3DCompile` is vkd3d-shader's and D3D12 is
+/// vkd3d-proton's, which differ from Microsoft's in what they take.
+pub(crate) fn under_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows::Win32::System::LibraryLoader::GetProcAddress;
+        // SAFETY: plain lookups in a module every process has.
+        unsafe {
+            GetModuleHandleW(w!("ntdll.dll"))
+                .is_ok_and(|ntdll| GetProcAddress(ntdll, windows::core::s!("wine_get_version")).is_some())
+        }
+    })
+}
+
+/// The host device's memory architecture; all false before the device is
+/// made or when the driver does not say.
+pub(crate) fn architecture() -> Architecture {
+    ARCHITECTURE.get().copied().unwrap_or_default()
+}
+
 static RETIRED: [Mutex<std::collections::VecDeque<(u64, Retired)>>; 16] =
     [const { Mutex::new(std::collections::VecDeque::new()) }; 16];
 
@@ -1080,6 +1134,8 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        let architecture = Architecture::query(&device);
+        let _ = ARCHITECTURE.set(architecture);
         if let Some(desc) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
             let name = String::from_utf16_lossy(&desc.Description);
             tracing::info!(
@@ -1087,8 +1143,22 @@ fn create() -> windows::core::Result<Host> {
                 vendor = format_args!("{:#06x}", desc.VendorId),
                 device = format_args!("{:#06x}", desc.DeviceId),
                 vram_mb = desc.DedicatedVideoMemory >> 20,
+                shared_mb = desc.SharedSystemMemory >> 20,
+                uma = architecture.uma,
+                cache_coherent_uma = architecture.cache_coherent_uma,
+                wine = under_wine(),
                 "host D3D12 adapter"
             );
+            if architecture.uma {
+                // An APU (or vkd3d-proton on one): the card's memory is the
+                // PC's. `vram_mb` is only the firmware's carve-out (512 MB
+                // on a Ryzen 5600G), not what the card can use; the budgets
+                // below come from the system's memory groups instead.
+                tracing::info!(
+                    "the card shares the PC's memory (UMA{}): its memory and the PC's are one pool",
+                    if architecture.cache_coherent_uma { ", cache coherent" } else { "" }
+                );
+            }
         }
         tracing::info!("host D3D12 device ready");
         Ok(Host {
