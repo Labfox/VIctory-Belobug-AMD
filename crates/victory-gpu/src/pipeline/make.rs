@@ -669,6 +669,9 @@ fn spawn_worker(screens_only: bool) -> bool {
     let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
     let spawned = std::thread::Builder::new()
         .name(format!("victory-pipelines-{slot}"))
+        // (Reserved only: the largest ray-tracing passes overflow the
+        // default 2 MiB, and under Wine an overflow hangs the thread.)
+        .stack_size(victory_shader::emit::PIPELINE_STACK)
         .spawn(move || {
             WORKER_SLOT.set(slot);
             // Below the title's own threads (loading, recording),
