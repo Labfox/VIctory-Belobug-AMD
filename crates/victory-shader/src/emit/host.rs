@@ -235,6 +235,30 @@ impl Host {
         Some((waves.WaveLaneCountMax, rdna))
     }
 
+    /// Tests: the hardware adapter's narrowest wave, asked once (0 without one), so that
+    /// tests translate as for the GPU they run on ([`super::lower`]'s `host_min_wave`).
+    #[cfg(test)]
+    pub(crate) fn test_min_wave() -> u32 {
+        static MIN: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *MIN.get_or_init(|| Host::new(false).ok().and_then(|h| h.min_wave()).unwrap_or(0))
+    }
+
+    /// The narrowest wave the adapter runs (`WaveLaneCountMin`): 64 on AMD GCN, which has no
+    /// waves of 32 ([`super::set_host_min_wave`]).
+    pub fn min_wave(&self) -> Option<u32> {
+        let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: a feature structure of the requested type and size.
+        unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut waves).cast(),
+                size_of_val(&waves) as u32,
+            )
+        }
+        .ok()?;
+        Some(waves.WaveLaneCountMin)
+    }
+
     /// The root signature translated shaders expect: user data per stage
     /// at `b0`, immediate samplers per stage at `s<n>`, heaps directly
     /// indexed.

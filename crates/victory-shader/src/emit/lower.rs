@@ -359,6 +359,14 @@ struct Lower<'a> {
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
+    /// A console wave32 compute program that needs its own wave size on a host without waves
+    /// of 32 (AMD GCN): each console wave runs in a host wave of 64 of its own, console thread
+    /// `t` as host thread `t / 32 * 64 + t % 32` (`Shader::host_threads`), and the upper 32
+    /// lanes of every host wave leave at the start. The lanes that run are then the console's
+    /// lane for lane: ballots' high dwords are 0, a lane read names a lane of this wave, and
+    /// the wave's operations see only the console's lanes. (Barriers: an AMD wave waits at a
+    /// group barrier while any of its lanes runs, as for the threads past a count.)
+    padded: bool,
     wave_base: Option<V>,
     /// A partial final group (`USER_DISPATCH_THREADS_X`) whose console waves are two host
     /// waves: the threads past the count stay for the exchange's group barriers, so they
@@ -1437,6 +1445,47 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The narrowest wave the host GPU runs (0: not known); see [`set_host_min_wave`].
+static HOST_MIN_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The host GPU's `WaveLaneCountMin`: 64 (AMD GCN, as Vega) has no waves of 32, so a console
+/// wave32 compute program that needs its own wave size (`WaveSize(32)`, which such a host
+/// refuses) runs in a host wave of 64 of its own instead, its upper 32 lanes idle
+/// ([`Lower::padded`]).
+pub fn set_host_min_wave(lanes: u32) {
+    HOST_MIN_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// This thread's choice for [`host_min_wave`] (a test's, `translate`'s), over the host's.
+pub fn set_thread_min_wave(lanes: Option<u32>) {
+    THREAD_MIN_WAVE.set(lanes);
+}
+
+pub(super) fn host_min_wave() -> u32 {
+    if let Some(lanes) = THREAD_MIN_WAVE.get() {
+        return lanes;
+    }
+    let lanes = HOST_MIN_WAVE.load(std::sync::atomic::Ordering::Relaxed);
+    // (Tests translate as for the GPU they run on, unless told otherwise.)
+    #[cfg(all(test, windows))]
+    if lanes == 0 {
+        return super::host::Host::test_min_wave();
+    }
+    lanes
+}
+
+thread_local! {
+    static THREAD_MIN_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The host thread-group size of a console wave32 program of `threads` threads run with a
+/// host wave of 64 for each of its waves of 32 ([`Lower::padded`]): `None` past the host's
+/// 1,024 threads in a group (console groups of more than 512 threads).
+pub(super) fn padded_threads(threads: [u32; 3]) -> Option<[u32; 3]> {
+    let waves = threads.iter().product::<u32>().div_ceil(32);
+    (waves * 64 <= 1024).then_some([waves * 64, 1, 1])
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1514,8 +1563,8 @@ fn own_bits_on() -> bool {
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+pub fn host_settings() -> [u32; 5] {
+    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna(), host_min_wave()]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1820,6 +1869,7 @@ impl<'a> Lower<'a> {
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
+        let mut padded = false;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -1950,6 +2000,17 @@ impl<'a> Lower<'a> {
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
+                // A host without waves of 32 refuses `WaveSize(32)`: a host wave of 64 for each
+                // console wave instead (`Lower::padded`).
+                if wave == 32
+                    && !x.native.wave64
+                    && host_min_wave() > 32
+                    && let Some(host) = padded_threads(cs.threads)
+                {
+                    padded = true;
+                    s.wave_size = Some(64);
+                    s.host_threads = Some(host);
+                }
             }
         }
         // The title's barriers a thread of the group may never reach, which
@@ -2115,6 +2176,7 @@ impl<'a> Lower<'a> {
             clane: None,
             pair: None,
             halves,
+            padded,
             partial_active: None,
             wave_base: None,
             flat: None,
@@ -2738,6 +2800,25 @@ impl<'a> Lower<'a> {
 
     fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
         let p = self.x.p;
+        if self.padded {
+            // The upper 32 lanes of every host wave, and the lanes past the console's threads,
+            // leave here: before anything else, so that no wave operation, store or barrier
+            // counts them (as the threads past a count, below).
+            let original = self.s.entry;
+            let i32t = self.s.t.i32;
+            let h = self.s.op(original, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            let (k32, zero) = (self.s.m.i32(32), self.s.m.i32(0));
+            let upper = self.s.m.bin(original, Bin::And, h, k32);
+            let lower = self.s.m.cmp(original, pred::EQ, upper, zero);
+            let t = self.padded_thread();
+            let total = self.s.m.i32(self.s.threads.expect("compute").iter().product::<u32>());
+            let inside = self.s.m.cmp(original, pred::IULT, t, total);
+            let runs = self.s.m.bin(original, Bin::And, lower, inside);
+            let (body, done) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(original, Term::CondBr(runs, body, done));
+            self.s.m.terminate(done, Term::Ret);
+            self.s.entry = body;
+        }
         if counted {
             // Before anything else, so that wave counts, reads of the first
             // lane and stores know only the lanes that run.
@@ -4667,6 +4748,19 @@ impl<'a> Lower<'a> {
         Some(base)
     }
 
+    /// With [`Self::padded`]: the console thread index of this thread in the group, from the
+    /// host's (`h / 64 * 32 + h % 32`; past the console's threads for the upper lanes, which
+    /// leave at the start).
+    fn padded_thread(&mut self) -> V {
+        let (e, i32t) = (self.s.entry, self.s.t.i32);
+        let h = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let (k6, k5, k31) = (self.s.m.i32(6), self.s.m.i32(5), self.s.m.i32(31));
+        let wave = self.s.m.bin(e, Bin::LShr, h, k6);
+        let base = self.s.m.bin(e, Bin::Shl, wave, k5);
+        let lane = self.s.m.bin(e, Bin::And, h, k31);
+        self.s.m.bin(e, Bin::Add, base, lane)
+    }
+
     /// The console thread index of this thread in the group: `wave_base` plus the host lane
     /// (host waves of 32), else the wave's first thread index rounded down plus the lane.
     fn console_thread(&mut self) -> V {
@@ -5123,15 +5217,20 @@ impl<'a> Lower<'a> {
     /// plus the lane index. (A bijection while each host wave holds a
     /// wave-aligned run of flat ids, as the console's waves do.)
     fn thread_id(&mut self, c: u8) -> Val {
-        if !self.console_lanes {
+        if !self.console_lanes && !self.padded {
             return self.compute_id("threadIdInGroup.i32", 95, c);
         }
         let [x, y, _] = self.s.threads.expect("compute");
         let e = self.s.entry;
         let i32t = self.s.t.i32;
-        if self.halves.is_some() {
-            let f = self.console_thread();
-            self.s.flags |= flags::WAVE_OPS;
+        if self.halves.is_some() || self.padded {
+            let f = if self.padded {
+                // (the host's flat thread index and arithmetic: no wave operation)
+                self.padded_thread()
+            } else {
+                self.s.flags |= flags::WAVE_OPS;
+                self.console_thread()
+            };
             let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
             return Val::I32(match c {
                 0 => self.s.m.bin(e, Bin::URem, f, xk),
@@ -5436,6 +5535,14 @@ impl<'a> Lower<'a> {
     }
 
     fn read_lane(&mut self, x: V, lane: V) -> V {
+        // (`padded`: a lane of this console wave of 32, as the console reads lane & 31; the
+        // host wave's upper lanes have left)
+        let lane = if self.padded {
+            let k31 = self.s.m.i32(31);
+            self.s.m.bin(self.cur, Bin::And, lane, k31)
+        } else {
+            lane
+        };
         self.s.op(
             self.cur,
             "waveReadLaneAt.i32",

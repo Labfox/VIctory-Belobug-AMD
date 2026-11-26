@@ -253,6 +253,10 @@ pub fn run(
         if let Some(name) = host.adapter_name() {
             println!("pipeline adapter: {name}");
         }
+        // (A host without waves of 32 gets console wave32 programs in waves of 64.)
+        if let Some(min) = host.min_wave() {
+            victory_shader::emit::set_host_min_wave(min);
+        }
         host.translation_caps()
     } else {
         None

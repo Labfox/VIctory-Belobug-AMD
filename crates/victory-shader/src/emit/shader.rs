@@ -252,6 +252,10 @@ pub(crate) struct Shader {
     pub nonuniform_handles: u32,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
+    /// The thread-group size the host runs, where it is not `threads` (a
+    /// console wave of 32 in a host wave of 64 of its own: `Lower::padded`).
+    /// `threads` stays the console's, which the program's thread ids count.
+    pub host_threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
@@ -307,6 +311,7 @@ impl Shader {
             flags: 0,
             nonuniform_handles: 0,
             threads: None,
+            host_threads: None,
             wave_size: None,
             lds_dwords: 0,
             lds: None,
@@ -849,7 +854,7 @@ impl Shader {
             let state = [3, g.max_vertices, 1, 5, 1].map(|n| Some(i32c(&mut self, n)));
             props.push(self.m.md_node(state.to_vec()));
         }
-        if let Some(threads) = self.threads {
+        if let Some(threads) = self.host_threads.or(self.threads) {
             let t = threads.map(|n| Some(i32c(&mut self, n)));
             let t = self.m.md_node(t.to_vec());
             match self.mesh {
@@ -976,7 +981,7 @@ impl Shader {
             mesh: self.mesh.map(|m| (m, self.lds_dwords * 4)),
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
-            threads: self.threads.unwrap_or_default(),
+            threads: self.host_threads.or(self.threads).unwrap_or_default(),
             wave_size: self.wave_size,
         });
         let hash = [0u8; 20];
