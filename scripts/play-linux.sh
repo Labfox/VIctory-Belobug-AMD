@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Starts the title on Linux under Proton, with the settings of scripts/play.ps1.
+#   scripts/play-linux.sh --exe <path of your own copy's executable> [options]
+# --safe         without the newer, faster ways (the first thing to try when something is wrong)
+# --ray-tracing  the title's own ray-traced indirect light
+# --low-memory   for 16 GB PCs and integrated GPUs: Series S profile, the residency budgets
+#                (VICTORY_RESIDENCY=1) and smaller card buffers, after codec-d/cool_fox's 4 GB profile
+# --build B      target/x86_64-pc-windows-msvc/B (diag, the default, or release); scripts/build-linux.sh makes it
+# Anything after `--` is passed as KEY=VALUE settings: -- VICTORY_PANEL=1
+#
+# Proton: $PROTON_DIR, else the newest GE-Proton under ~/.local/share/Steam/compatibilitytools.d
+# (`umu-run` with PROTONPATH=GE-Proton downloads one). Prefix: $WINEPREFIX, else
+# ~/.local/share/victory/prefix, made by umu-run or Proton on first use.
+#
+# The D3D12 and DXGI DLLs must be Proton's (vkd3d-proton, DXVK), not Wine's built-in ones,
+# which are vkd3d: no mesh shaders, no SM 6.6. Proton's own launcher sets that; Proton's
+# `wine`, run directly as here, needs WINEDLLOVERRIDES.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+
+exe="" safe=0 rt=0 low=0 build=diag more=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --exe) exe="$2"; shift 2 ;;
+        --safe) safe=1; shift ;;
+        --ray-tracing) rt=1; shift ;;
+        --low-memory) low=1; shift ;;
+        --build) build="$2"; shift 2 ;;
+        --) shift; more=("$@"); break ;;
+        -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+        *) echo "unknown option $1 (--help)" >&2; exit 1 ;;
+    esac
+done
+[[ -n "$exe" ]] || { echo "--exe <path of your copy's executable> is needed" >&2; exit 1; }
+[[ -f "$exe" ]] || { echo "No $exe." >&2; exit 1; }
+victory="$root/target/x86_64-pc-windows-msvc/$build/victory.exe"
+[[ -f "$victory" ]] || { echo "No $victory. Build it first: scripts/build-linux.sh" >&2; exit 1; }
+
+proton="${PROTON_DIR:-$(ls -d "$HOME"/.local/share/Steam/compatibilitytools.d/GE-Proton* 2>/dev/null | sort -V | tail -1)}"
+wine="$proton/files/bin/wine"
+[[ -x "$wine" ]] || { echo "No Proton found. Get one: GAMEID=umu-0 PROTONPATH=GE-Proton umu-run wineboot -u" >&2; exit 1; }
+export WINEPREFIX="${WINEPREFIX:-$HOME/.local/share/victory/prefix}"
+[[ -d "$WINEPREFIX/drive_c" ]] || { echo "No prefix at $WINEPREFIX. Make it: GAMEID=umu-0 WINEPREFIX=$WINEPREFIX PROTONPATH=GE-Proton umu-run wineboot -u" >&2; exit 1; }
+
+# (Settings left over in this shell go, as in play.ps1; where your files are stays.)
+while IFS='=' read -r name _; do
+    case "$name" in
+        VICTORY_CONFIG|VICTORY_GAME_DIR|VICTORY_CACHE_DIR|VICTORY_DATA_DIR|VICTORY_FIDELITYFX_DIR) ;;
+        VICTORY_*) unset "$name" ;;
+    esac
+done < <(env)
+
+export VICTORY_TEXTURE_NO_WAIT=1 VICTORY_RELAY=2 VICTORY_WIDE_BACK=1 VICTORY_CARD_REHASH_RUNS=1 \
+    VICTORY_JOIN_COPIES=1 VICTORY_INDIRECT_WINDOW=1 VICTORY_RELAY_COPY=1 VICTORY_CARD_STEPS=2 \
+    VICTORY_INDIRECT_BATCH=2 VICTORY_MAP_THREADS=1 VICTORY_TITLE_PRIORITIES=0 VICTORY_CARD_AWAKE=1 \
+    VICTORY_SHOW_AFTER=1 VICTORY_AMBIENT=0.8 VICTORY_D3D12_DRED=light
+if [[ $safe == 1 ]]; then
+    export VICTORY_UNDER_WIDE=0 VICTORY_LAND_ECHO=0
+else
+    export VICTORY_THIN=1 VICTORY_JOIN_PARTS=8 VICTORY_UPLOAD_AHEAD=1
+fi
+[[ $rt == 1 ]] && export VICTORY_BVH_BUILDER=1
+console=()
+if [[ $low == 1 ]]; then
+    console=(--console series-s)
+    export VICTORY_RESIDENCY=1 VICTORY_CARD_BUFFERS_MIN_KB=4096 VICTORY_CARD_BUFFERS_MB=256 VICTORY_D3D12_BACKGROUND=0
+fi
+for kv in "${more[@]}"; do export "${kv?}"; done
+
+export WINEDLLOVERRIDES="d3d12=n;d3d12core=n;dxgi=n;d3d11=n;d3d10core=n${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+export WINEDEBUG="${WINEDEBUG:--all}"
+# vkd3d-proton's pipeline cache, kept out of the checkout.
+export VKD3D_SHADER_CACHE_PATH="${VKD3D_SHADER_CACHE_PATH:-$HOME/.cache/victory/vkd3d}"
+mkdir -p "$VKD3D_SHADER_CACHE_PATH"
+
+# Wine does not translate arguments: the title's path as Windows sees it (Z: is /).
+abs="$(realpath "$exe")"
+winexe="Z:${abs//\//\\}"
+cd "$root"   # victory.toml is looked for here
+exec "$wine" "$victory" run "$winexe" --execute "${console[@]}"

@@ -117,6 +117,27 @@ Commands, debugging switches and upstream's own description:
 [docs/README-fxceless.md](docs/README-fxceless.md). Every `VICTORY_...` switch is
 described in a comment where it is read.
 
+### On Linux, under Proton (experimental)
+
+The Windows binaries build on Linux with [cargo-xwin](https://github.com/rust-cross/cargo-xwin)
+and run under GE-Proton (vkd3d-proton for D3D12). You need rustup, `cargo install --locked cargo-xwin`,
+clang and lld, and a Vulkan driver with mesh shaders (RADV has them on Vega and later).
+
+```sh
+XWIN_ACCEPT_LICENSE=1 scripts/build-linux.sh      # Microsoft's CRT and SDK are downloaded on the first build
+scripts/build-linux.sh --test                     # what runs natively: formats, shader translator, PE, pipeline store
+GAMEID=umu-0 PROTONPATH=GE-Proton WINEPREFIX=~/.local/share/victory/prefix umu-run wineboot -u   # Proton and its prefix, once
+scripts/play-linux.sh --exe <path of your copy's executable> --low-memory
+```
+
+Wine's own `d3d12.dll` is vkd3d, without mesh shaders or SM 6.6: the launcher
+makes Wine load Proton's vkd3d-proton and DXVK instead (`WINEDLLOVERRIDES`).
+Under Wine, `D3DCompile` is vkd3d-shader's, which embeds no `[RootSignature]`,
+so the layer's own passes make their root signatures in code (`crates/victory-gpu/src/rootsig.rs`;
+the fixes of DoubleGhosty/cool_fox#10). `--low-memory` is for 16 GB PCs and integrated
+GPUs: the Series S profile and the residency budgets. Tested so far only on one
+Ryzen 5 5600G (Vega 7, 15 GB RAM), without the title running yet.
+
 ## What is different here
 
 In short; the reasons and the measurements are in [docs/findings.md](docs/findings.md).
