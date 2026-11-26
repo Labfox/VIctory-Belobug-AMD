@@ -4474,8 +4474,8 @@ float4 lit() : SV_Target { return 1.0; }
         formats[0] = DXGI_FORMAT(61);
         // SAFETY: plain creation; the description points at live data.
         let (signature, pipeline) = unsafe {
-            let signature: ID3D12RootSignature =
-                host.device.CreateRootSignature(0, &vs[..]).unwrap();
+            // (The source's `RS`, made here: Wine's compiler embeds none.)
+            let signature = crate::rootsig::of_source(&host.device, SOURCE, "depth plane test").unwrap();
             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&signature),
                 VS: code(&vs[..]),

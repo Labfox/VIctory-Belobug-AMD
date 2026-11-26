@@ -97,13 +97,18 @@ const RING: u64 = 64;
 /// Records read this many after they were asked for.
 const LAG: u64 = 16;
 
+// Wine's compiler (vkd3d-shader) has no `Load`, `Load4` or `Interlocked*`
+// methods on `RWByteAddressBuffer`, only stores: the exposure pass reads the
+// stand-in's stats, a root UAV, as words (`RWStructuredBuffer<uint>`, the same
+// bytes). The lux pass reads the title's own view through a table, which is
+// raw: it keeps `Load4`, and is not made under Wine.
 const SOURCE: &str = r#"
 cbuffer Set : register(b0) { uint record; uint cells; uint has_stats; uint unused; };
 RWByteAddressBuffer ring : register(u0);
 #ifdef EXPOSURE
 Texture2D<float4> average : register(t0);
 Texture2D<float4> before : register(t1);
-RWByteAddressBuffer stats : register(u1);
+RWStructuredBuffer<uint> stats : register(u1);
 RWStructuredBuffer<float4> mean : register(u2);
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
@@ -112,8 +117,11 @@ void exposure() {
     ring.Store4(at, asuint(average.Load(int3(0, 0, 0))));
     ring.Store4(at + 16, asuint(before.Load(int3(0, 0, 0))));
     if (has_stats != 0) {
-        ring.Store4(at + 64, stats.Load4(0));
-        stats.Store4(0, uint4(0, 0, 0, 0));
+        ring.Store4(at + 64, uint4(stats[0], stats[1], stats[2], stats[3]));
+        stats[0] = 0;
+        stats[1] = 0;
+        stats[2] = 0;
+        stats[3] = 0;
         ring.Store4(at + 80, asuint(mean[cells]));
     } else {
         ring.Store4(at + 64, uint4(0, 0, 0, 0));
@@ -137,7 +145,8 @@ void lux() {
 
 struct Pass {
     exposure: (ID3D12RootSignature, ID3D12PipelineState),
-    lux: (ID3D12RootSignature, ID3D12PipelineState),
+    /// Only with [`lux_on`], and not under Wine (its compiler refuses the pass).
+    lux: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
     ring: ID3D12Resource,
     data: usize,
 }
@@ -153,9 +162,10 @@ fn pipeline(
     entry: windows::core::PCSTR,
 ) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
     let code = crate::host::compile(&format!("#define {part}\n#define RS \"{rs}\"\n{SOURCE}"), entry, s!("cs_5_1"))?;
-    // SAFETY: the root signature is inside the shader; plain creations.
+    // As the shader's `RS`, made here: Wine's compiler embeds none.
+    let root = crate::rootsig::from_rs(device, rs, part)?;
+    // SAFETY: plain creations.
     unsafe {
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
@@ -172,7 +182,10 @@ fn pass() -> Option<&'static Pass> {
         let host = host()?;
         let made = || -> windows::core::Result<Pass> {
             let exposure = pipeline(&host.device, "EXPOSURE", RS_EXPOSURE, s!("exposure"))?;
-            let lux = pipeline(&host.device, "LUX", RS_LUX, s!("lux"))?;
+            // (Its own: without it the exposure records still come.)
+            let lux = lux_on()
+                .then(|| pipeline(&host.device, "LUX", RS_LUX, s!("lux")))
+                .and_then(|made| made.inspect_err(|e| tracing::warn!(error = %e, "no lux probe")).ok());
             let (ring, data) = host.shared_buffer(RECORD * RING * 4).ok_or_else(windows::core::Error::empty)?;
             // SAFETY: the mapping holds the whole buffer.
             unsafe { std::ptr::write_bytes(data, 0, (RECORD * RING * 4) as usize) };
@@ -266,7 +279,7 @@ pub(crate) fn after_exposure(list: &HostList, average: D3D12_GPU_DESCRIPTOR_HAND
 
 /// After the lux program's dispatch: its input and output.
 pub(crate) fn after_lux(list: &HostList, input: D3D12_GPU_DESCRIPTOR_HANDLE, output: D3D12_GPU_DESCRIPTOR_HANDLE) -> bool {
-    let Some(pass) = pass() else {
+    let Some((pass, lux)) = pass().and_then(|p| Some((p, p.lux.as_ref()?))) else {
         return false;
     };
     let n = ASKED.load(Relaxed).saturating_sub(1);
@@ -276,8 +289,8 @@ pub(crate) fn after_lux(list: &HostList, input: D3D12_GPU_DESCRIPTOR_HANDLE, out
     // SAFETY: as in `after_exposure`.
     unsafe {
         uav_barrier(l);
-        l.SetComputeRootSignature(&pass.lux.0);
-        l.SetPipelineState(&pass.lux.1);
+        l.SetComputeRootSignature(&lux.0);
+        l.SetPipelineState(&lux.1);
         l.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, input);
         l.SetComputeRootDescriptorTable(2, output);
@@ -306,6 +319,9 @@ mod tests {
             return;
         };
         pipeline(&host.device, "EXPOSURE", RS_EXPOSURE, s!("exposure")).expect("exposure pass");
-        pipeline(&host.device, "LUX", RS_LUX, s!("lux")).expect("lux pass");
+        // (Under Wine the lux pass is not made: its compiler has no `Load4`
+        // on a `RWByteAddressBuffer`.)
+        let lux = pipeline(&host.device, "LUX", RS_LUX, s!("lux"));
+        assert!(lux.is_ok() || crate::host::under_wine(), "lux pass: {:?}", lux.err());
     }
 }

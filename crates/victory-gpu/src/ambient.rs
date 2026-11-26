@@ -219,7 +219,9 @@ RWStructuredBuffer<float4> cells : register(u1);
 RWStructuredBuffer<float4> points : register(u2);
 // For the light probe (`crate::lightprobe`): sampled pixels, and the sums of
 // what the title's resolve left, what was found and what was written.
-RWByteAddressBuffer stats : register(u3);
+// (Words, not a byte address buffer: Wine's compiler has no `InterlockedAdd`
+// method on `RWByteAddressBuffer`. A root UAV: the same bytes.)
+RWStructuredBuffer<uint> stats : register(u3);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
@@ -421,10 +423,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
     light[p] = pack(written);
     if (probe != 0 && (at.x & 15) == 0 && (at.y & 15) == 0) {
         uint ignored;
-        stats.InterlockedAdd(0, 1, ignored);
-        stats.InterlockedAdd(4, uint(min(left, 1000.0) * 256.0), ignored);
-        stats.InterlockedAdd(8, uint(min(dot(found, LUMA), 1000.0) * 256.0), ignored);
-        stats.InterlockedAdd(12, uint(min(dot(written, LUMA), 1000.0) * 256.0), ignored);
+        InterlockedAdd(stats[0], 1, ignored);
+        InterlockedAdd(stats[1], uint(min(left, 1000.0) * 256.0), ignored);
+        InterlockedAdd(stats[2], uint(min(dot(found, LUMA), 1000.0) * 256.0), ignored);
+        InterlockedAdd(stats[3], uint(min(dot(written, LUMA), 1000.0) * 256.0), ignored);
     }
 }
 #endif
@@ -458,23 +460,15 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
-        // SAFETY: the root signature is inside the shader; plain creations.
+        if root.is_none() {
+            // As the shader's `RS`, made here: Wine's compiler embeds none.
+            // (Read from the source, so that it follows the shader: a list
+            // written out here had 12 constants and no `u3` after the
+            // shader had 15 and the stats buffer.)
+            root = Some(crate::rootsig::of_source(device, SOURCE, "indirect light stand-in")?);
+        }
+        // SAFETY: plain creations.
         unsafe {
-            if root.is_none() {
-                // As the shader's `RS`, made here: Wine's compiler embeds none.
-                use crate::rootsig::Param;
-                root = Some(crate::rootsig::make(
-                    device,
-                    &[
-                        Param::Constants { register: 0, count: 12 },
-                        Param::SrvTable { register: 0, count: 1, visibility: D3D12_SHADER_VISIBILITY_ALL },
-                        Param::UavTable { register: 0, count: 1 },
-                        Param::Uav(1),
-                        Param::Uav(2),
-                    ],
-                    "indirect light stand-in",
-                )?);
-            }
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },

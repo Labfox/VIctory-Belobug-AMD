@@ -43,7 +43,9 @@ const SOURCE: &str = r#"
 cbuffer Look : register(b0) { uint at; uint words; uint was; uint now; uint found_at; };
 ByteAddressBuffer card : register(t0);
 ByteAddressBuffer cpu : register(t1);
-RWByteAddressBuffer found : register(u0);
+// (Words, not a byte address buffer: Wine's compiler has no `InterlockedAdd`
+// method on `RWByteAddressBuffer`. A root UAV: the same bytes.)
+RWStructuredBuffer<uint> found : register(u0);
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -51,8 +53,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint k = id.x * 4u, n;
     uint c = card.Load(at + k), w = cpu.Load(was + k);
     if (c == w || cpu.Load(now + k) != w) return;
-    found.InterlockedAdd(found_at, 1u, n);
-    if (n == 0u) found.Store3(found_at + 4u, uint3(at + k, c, w));
+    uint f = found_at / 4u;
+    InterlockedAdd(found[f], 1u, n);
+    if (n == 0u) {
+        found[f + 1u] = at + k;
+        found[f + 2u] = c;
+        found[f + 3u] = w;
+    }
 }
 "#;
 
@@ -69,10 +76,10 @@ fn pass(host: &Host) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
         let code = compile(SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
-        // SAFETY: the code lives through the calls; the root signature is
-        // inside it.
+        // As the shader's `RS`, made here: Wine's compiler embeds none.
+        let root = crate::rootsig::of_source(&host.device, SOURCE, "upload check").ok()?;
+        // SAFETY: the code lives through the calls.
         unsafe {
-            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
             let pso: ID3D12PipelineState = host
                 .device
                 .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {

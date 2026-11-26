@@ -709,12 +709,12 @@ pub(crate) mod tests {
 
     const WORKER_CS: &str = r#"
 #define RS "UAV(u0)"
-RWByteAddressBuffer hits : register(u0);
+RWStructuredBuffer<uint> hits : register(u0);
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void main() {
     uint prev;
-    hits.InterlockedAdd(0, 1, prev);
+    InterlockedAdd(hits[0], 1, prev);
 }
 "#;
 
@@ -939,7 +939,12 @@ void main() {
                 code.GetBufferPointer().cast::<u8>(),
                 code.GetBufferSize(),
             );
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+            // The source's `RS` made here (Wine's compiler embeds none), else
+            // the one in the shader.
+            let root: ID3D12RootSignature = match crate::rootsig::parse_source(source) {
+                Some(_) => crate::rootsig::of_source(device, source, "test pass")?,
+                None => device.CreateRootSignature(0, bytes)?,
+            };
             let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE {
