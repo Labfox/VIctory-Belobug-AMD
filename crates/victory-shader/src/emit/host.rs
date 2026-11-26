@@ -235,6 +235,20 @@ impl Host {
         Some((waves.WaveLaneCountMax, rdna))
     }
 
+    /// Whether the device has mesh shaders (`MeshShaderTier`).
+    pub fn mesh_shaders(&self) -> bool {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        // SAFETY: a feature structure of the requested type and size.
+        let queried = unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS7,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        queried.is_ok() && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
+    }
+
     /// Tests: the hardware adapter's narrowest wave, asked once (0 without one), so that
     /// tests translate as for the GPU they run on ([`super::lower`]'s `host_min_wave`).
     #[cfg(test)]
@@ -569,6 +583,12 @@ impl Host {
         ms: &[u8],
         ps: &[u8],
     ) -> Result<ID3D12PipelineState, String> {
+        // Asked first: vkd3d-proton passes a mesh pipeline to a Vulkan driver without mesh
+        // shaders as it is, and RADV before RDNA2 (Vega under Mesa 26.3.1) compiles it as far as
+        // a stage it has no form for, and ends the process.
+        if !self.mesh_shaders() {
+            return Err("the device has no mesh shaders".to_owned());
+        }
         /// A stream subobject: its type, then its description, pointer-aligned.
         #[repr(C, align(8))]
         struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
