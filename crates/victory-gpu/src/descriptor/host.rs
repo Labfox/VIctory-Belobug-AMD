@@ -1625,6 +1625,13 @@ fn dynamic_slots(count: u32, null: u32) -> u32 {
     null.saturating_sub(count).min(most).max(DYNAMIC)
 }
 
+/// `VICTORY_SLOT_KEEP_IDLE=1`: a dynamic slot given back keeps what it
+/// showed until it is made again ([`HostHeap::release`]).
+fn keep_idle() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SLOT_KEEP_IDLE").is_some_and(|v| v == "1"))
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -2788,6 +2795,25 @@ impl HostHeap {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             slots.fill(false);
+        }
+        drop(guard);
+        // What the slots showed goes too (retired: a submission still
+        // running may read it). Kept until the slot was made again, the last
+        // scratch chunk each idle slot showed stayed alive after the chunk
+        // pool had let it go: on the Vega 7 some 635 chunks, 425 MB, beside
+        // the 229 the pool counted. The slots are given back once the list
+        // that took them has run; nothing reads them before they are made
+        // again. `VICTORY_SLOT_KEEP_IDLE=1`: kept, as before.
+        if !keep_idle() {
+            let first = first as usize;
+            for index in first..first + (end - at as usize).min(n as usize) {
+                if let Some(slot) = self.kept.get(index) {
+                    let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    if let Some(old) = old {
+                        crate::host::retire_resource(old);
+                    }
+                }
+            }
         }
     }
 
