@@ -667,6 +667,123 @@ pub(crate) extern "system" fn create_compute(
     )
 }
 
+/// Device method 0x218's description: the root signature, then the four
+/// sections of a compute program as the console's FSPX format has them, each
+/// a pointer and a size: the pipeline registers (0x1c bytes), the pipeline
+/// metadata (0x14, a hash), the GFX10 code, and the program metadata (0x18
+/// bytes and 32 a record). Found by the sizes and their order, which match
+/// the FSPX programs of the AMD upscaler's containers exactly
+/// (`victory_shader::native::fspx_program`); the title calls it from
+/// title+0x24800d5 with the description at a map node of its own.
+#[repr(C)]
+pub(crate) struct SectionsHead {
+    _root: This,
+    sections: [Bytecode; 4],
+}
+
+/// The FSPX kinds of [`SectionsHead::sections`], in order.
+const FSPX_KINDS: [u32; 4] = [0, 1, 6, 7];
+
+/// An `FSPX` part of the four sections (`kinds`), as the upscaler's `ACCC`
+/// parts carry it: "FSPX", version 1, the entry count, the size; entries of
+/// kind, offset, size and 0 from +0x10; the sections after them.
+fn fspx(sections: &[Vec<u8>; 4]) -> Vec<u8> {
+    let header = 0x10 + 16 * sections.len();
+    let size = header + sections.iter().map(Vec::len).sum::<usize>();
+    let mut out = Vec::with_capacity(size);
+    out.extend_from_slice(b"FSPX");
+    for word in [1u32, sections.len() as u32, size as u32] {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    let mut at = header;
+    for (kind, section) in FSPX_KINDS.iter().zip(sections) {
+        for word in [*kind, at as u32, section.len() as u32, 0] {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        at += section.len();
+    }
+    for section in sections {
+        out.extend_from_slice(section);
+    }
+    out
+}
+
+/// Whether `sections` look like an FSPX program: registers of 0x1c bytes, a
+/// hash of 0x14, code, and program metadata of 0x18 + 32n bytes whose third
+/// word is the code's size in dwords.
+fn fspx_shaped(sections: &[Vec<u8>; 4]) -> bool {
+    let [packet, hash, code, meta] = sections;
+    let word = |b: &[u8], at: usize| b.get(at..at + 4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+    packet.len() == 0x1c
+        && hash.len() == 0x14
+        && !code.is_empty()
+        && code.len() % 4 == 0
+        && meta.len() >= 0x18
+        && (meta.len() - 0x18) % 32 == 0
+        && word(meta, 8) == Some((code.len() / 4) as u32)
+}
+
+/// Device method 0x218: a compute pipeline from the sections of an FSPX
+/// program ([`SectionsHead`]), made into a container with an `ACCC` part as
+/// the upscaler's are, and then as [`create_compute`]. A description of
+/// another shape stays refused, as before (`device::unknown_pipeline`).
+pub(crate) extern "system" fn create_compute_sections(
+    this: This,
+    desc: *const SectionsHead,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    // Off unless `VICTORY_FSPX_SECTIONS=1`: of the programs that translate,
+    // some draw wrong. On the Vega 7 the opening scenes came out flat grey
+    // with it (run 23) and drew with it off (run 24), the title going its
+    // own way without these pipelines, as it always did.
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_FSPX_SECTIONS").is_some_and(|v| v == "1"));
+    #[cfg(windows)]
+    if on {
+        // SAFETY: the title passes a description (null is tolerated).
+        if let Some(head) = unsafe { desc.as_ref() } {
+            let read = |b: &Bytecode| -> Option<Vec<u8>> {
+                if b.code.is_null() || b.size == 0 || b.size > 1 << 20 {
+                    return None;
+                }
+                let mut bytes = vec![0u8; b.size];
+                crate::host::read_into(b.code, &mut bytes).then_some(bytes)
+            };
+            let sections = [0, 1, 2, 3].map(|i| read(&head.sections[i]));
+            if let [Some(a), Some(b), Some(c), Some(d)] = sections {
+                let sections = [a, b, c, d];
+                if fspx_shaped(&sections) {
+                    let part = fspx(&sections);
+                    let container = victory_shader::dxbc::build(&[(victory_shader::FourCC::ACCC, &part)]);
+                    let made = shader("compute", &container);
+                    // Only a program that translates: refused, the title goes
+                    // its own way without it (as before this method was
+                    // written); made but not translated, its dispatches were
+                    // dropped and the frames came out black (run 22: 419 of
+                    // them "an FSPX resource of an unknown root type").
+                    if made.translated().is_none() {
+                        return crate::device::unknown_pipeline::<0x218>(this, desc.cast(), iid, out);
+                    }
+                    use std::sync::atomic::{AtomicU32, Ordering};
+                    static MADE: AtomicU32 = AtomicU32::new(0);
+                    let n = MADE.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n <= 4 || n.is_power_of_two() {
+                        tracing::info!(made = n, shader = ?made, code = sections[2].len(), records = (sections[3].len() - 0x18) / 32, "a compute pipeline from FSPX sections (device method 0x218)");
+                    }
+                    return hand_out(
+                        vec![made],
+                        None,
+                        iid,
+                        out,
+                    );
+                }
+            }
+        }
+    }
+    crate::device::unknown_pipeline::<0x218>(this, desc.cast(), iid, out)
+}
+
 /// Device method 0x1f0: the plain compute description plus console
 /// extensions `(desc, extension count, extensions, iid, out)`.
 /// shortcut: the extensions (console shader settings) are ignored, as is
@@ -837,6 +954,25 @@ mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
+
+    /// The FSPX part the sections make reads back as the upscaler's do.
+    #[test]
+    fn fspx_sections_make_an_fspx_part() {
+        let mut meta = vec![0u8; 0x18 + 32];
+        meta[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let sections = [vec![1u8; 0x1c], vec![2u8; 0x14], vec![3u8; 8], meta];
+        assert!(fspx_shaped(&sections));
+        let part = fspx(&sections);
+        assert_eq!(&part[..4], b"FSPX");
+        let word = |at: usize| u32::from_le_bytes(part[at..at + 4].try_into().unwrap());
+        assert_eq!((word(4), word(8), word(12) as usize), (1, 4, part.len()));
+        // The code entry: kind 6, after the header and the first two sections.
+        assert_eq!((word(0x30), word(0x34), word(0x38)), (6, 0x50 + 0x1c + 0x14, 8));
+        assert_eq!(part[word(0x34) as usize], 3);
+        let mut wrong = sections.clone();
+        wrong[3][8] = 3;
+        assert!(!fspx_shaped(&wrong));
+    }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
         pipeline(p)

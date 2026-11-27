@@ -356,7 +356,7 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// methods can be written.
 /// shortcut: not implemented. Answering `S_OK` here without making the
 /// pipeline would hand the title whatever its stack held as an object.
-extern "system" fn unknown_pipeline<const SLOT: usize>(
+pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
     _iid: *const Iid,
@@ -388,11 +388,34 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         let first = description
             .as_ref()
             .and_then(|w| words(w[0] as usize));
+        // The four (pointer, size) sections after the root signature (words
+        // 1-8, as 0x218's FSPX sections are laid out): the first 64 bytes of
+        // each, to tell their format.
+        #[cfg(windows)]
+        let sections: Vec<String> = description
+            .as_ref()
+            .map(|w| {
+                (0..4)
+                    .map(|i| {
+                        let (at, size) = (w[1 + 2 * i] as usize, w[2 + 2 * i] as usize);
+                        let mut bytes = vec![0u8; size.min(64)];
+                        if at != 0 && crate::host::read_into(at as *const u8, &mut bytes) {
+                            format!("{size:#x}: {}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+                        } else {
+                            format!("{size:#x}: unread")
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        #[cfg(not(windows))]
+        let sections: Vec<String> = Vec::new();
         tracing::warn!(
             slot = format_args!("{:#x}", SLOT),
             calls,
             description = format_args!("{description:x?}"),
             first_points_at = format_args!("{first:x?}"),
+            sections = format_args!("{sections:?}"),
             "a pipeline creation method that is not implemented: the title goes without this pipeline"
         );
     }
@@ -452,7 +475,7 @@ static FUNCTIONS: Table<160> = {
     f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
+    f[67] = pipeline::create_compute_sections as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
