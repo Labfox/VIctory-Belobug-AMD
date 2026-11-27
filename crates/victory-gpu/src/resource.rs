@@ -1789,6 +1789,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     if filled < floor {
         return true;
     }
+    // While the PC is short of memory (`VICTORY_RESIDENCY=1`: 3 GiB or less
+    // available), no more than the floor: on an integrated GPU the card's
+    // memory is the PC's, and the system's budgets for it do not count the
+    // title's own memory or anything else running. On the Vega 7 with the
+    // card allowed 12 GiB (`ttm.pages_limit`) the copies went on until the
+    // kernel's out-of-memory killer took the PC's other programs.
+    if crate::residency::pressured() {
+        return false;
+    }
     match memory {
         // What is kept for card copies of title buffers not made yet
         // (`crate::shadow::card_room_kept`) and for the render targets a
