@@ -118,9 +118,18 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most this much is kept (of the card's memory, with [`on_card`]).
+/// At most this much is kept (of the card's memory, with [`on_card`]); on a
+/// PC of 32 GB or less with the residency budgets (`VICTORY_RESIDENCY=1`),
+/// 192 MB: on an integrated GPU this is the PC's memory, and 280 MB of it
+/// stood idle on the Vega 7 between frames that send 120 MB.
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    if on_card() {
+        256 << 20
+    } else if crate::residency::limited_host_ram() {
+        192 << 20
+    } else {
+        768 << 20
+    }
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
