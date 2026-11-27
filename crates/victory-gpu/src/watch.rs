@@ -686,6 +686,118 @@ fn spread_each<T: Send>(n: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    if !hot_on() {
+        return kernel_written_raw(first, last);
+    }
+    // Hot pages (written nearly every time they were asked about) are taken
+    // as written, unasked: the kernel is asked about the others only, a run
+    // at a time. Never reset, a hot page stays writable, so the title's
+    // writes to it no longer fault either (under Wine both the asking and
+    // the faults take ntdll's lock, page by page).
+    let hot: Vec<bool> = {
+        let mut table = HOT_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        (first..last).map(|page| table.entry(page).or_default().take_unasked()).collect()
+    };
+    if !hot.iter().any(|&h| h) {
+        let found = kernel_written_raw(first, last)?;
+        note_asked(first, last, &found);
+        return Some(found);
+    }
+    let mut pages: Vec<(usize, u16)> = Vec::new();
+    let mut i = 0;
+    while i < hot.len() {
+        if hot[i] {
+            pages.push((first + i, WHOLE));
+            i += 1;
+            continue;
+        }
+        let mut k = i;
+        while k < hot.len() && !hot[k] {
+            k += 1;
+        }
+        let found = kernel_written_raw(first + i, first + k)?;
+        note_asked(first + i, first + k, &found);
+        pages.extend(found);
+        i = k;
+    }
+    pages.sort_unstable_by_key(|p| p.0);
+    HOT_TAKEN.fetch_add(hot.iter().filter(|&&h| h).count() as u64, std::sync::atomic::Ordering::Relaxed);
+    Some(pages)
+}
+
+/// `VICTORY_ASK_HOT=1`: pages written nearly every time are taken as written
+/// without asking ([`kernel_written`]); off by default.
+fn hot_on() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_ASK_HOT") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_HOT").is_some_and(|v| v == "1"))
+}
+
+/// How often a 64 KiB page was asked about and found written (both decaying:
+/// halved past 64), and how many times in a row it was taken unasked.
+#[derive(Default, Clone, Copy)]
+struct Heat {
+    asked: u16,
+    written: u16,
+    unasked: u16,
+}
+
+impl Heat {
+    /// Asked at least 8 times and found written at least 7 times in 8.
+    fn hot(self) -> bool {
+        self.asked >= 8 && u32::from(self.written) * 8 >= u32::from(self.asked) * 7
+    }
+
+    /// Whether this asking may take the page as written unasked: when hot,
+    /// but every 32nd time it is asked again, to see whether it cooled.
+    fn take_unasked(&mut self) -> bool {
+        if !self.hot() || self.unasked >= 31 {
+            self.unasked = 0;
+            return false;
+        }
+        self.unasked += 1;
+        true
+    }
+
+    fn asked(&mut self, written: bool) {
+        self.asked += 1;
+        self.written += u16::from(written);
+        if self.asked > 64 {
+            self.asked /= 2;
+            self.written /= 2;
+        }
+    }
+}
+
+/// Every page asked about since the start, by number ([`Heat`]).
+static HOT_PAGES: Mutex<BTreeMap<usize, Heat>> = Mutex::new(BTreeMap::new());
+/// Pages taken as written unasked, since the last frame line.
+pub(crate) static HOT_TAKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// For the memory line: pages taken as written unasked since the last line,
+/// and the pages hot now of those ever asked about.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn hot_line() -> (u64, usize, usize) {
+    let taken = HOT_TAKEN.swap(0, std::sync::atomic::Ordering::Relaxed);
+    let table = HOT_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    (taken, table.values().filter(|h| h.hot()).count(), table.len())
+}
+
+/// The kernel was asked about `[first, last)` and found `found` (in order).
+fn note_asked(first: usize, last: usize, found: &[(usize, u16)]) {
+    let mut table = HOT_PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut it = found.iter().map(|p| p.0).peekable();
+    for page in first..last {
+        let written = it.next_if_eq(&page).is_some();
+        table.entry(page).or_default().asked(written);
+    }
+}
+
+/// The kernel's answer for `[first, last)`, asked as it is ([`kernel_written`]).
+fn kernel_written_raw(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     FOUND.with(|found| {

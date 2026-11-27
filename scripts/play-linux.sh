@@ -68,7 +68,7 @@ console=()
 if [[ $low == 1 ]]; then
     console=(--console series-s)
     export VICTORY_RESIDENCY=1 VICTORY_CARD_BUFFERS_MIN_KB=4096 VICTORY_CARD_BUFFERS_MB=256 VICTORY_D3D12_BACKGROUND=0
-    export VICTORY_INPLACE=1 VICTORY_WINDOW_KB=256 VICTORY_WINDOW_TAILS=1
+    export VICTORY_INPLACE=1 VICTORY_WINDOW_KB=256 VICTORY_WINDOW_TAILS=1 VICTORY_ASK_HOT=1
 fi
 for kv in "${more[@]}"; do export "${kv?}"; done
 

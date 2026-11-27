@@ -1035,6 +1035,12 @@ fn log_memory() {
     // Round 3: whether windows hold the same memory more than once (they
     // can, once they are cut finer than 4 MiB), and how many host lists
     // the title made and never used.
+    {
+        let (taken, hot, known) = crate::watch::hot_line();
+        tracing::info!(
+            "write watch: {taken} pages of 64 KiB taken as written unasked since the last line (VICTORY_ASK_HOT); {hot} hot of {known} pages asked about"
+        );
+    }
     tracing::info!(
         "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
          memory that is in more than one window, and is copied once for each); asks given a window \
