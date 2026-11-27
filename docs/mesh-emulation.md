@@ -3,7 +3,7 @@
 The title draws its world with mesh shaders. A PC GPU without them (AMD before
 RDNA 2, NVIDIA before Turing, and on Linux any AMD GPU before GFX10.3) gets no
 mesh pipeline, so every world draw is dropped. This note is the research for
-emulating them; nothing of it is built yet.
+emulating them; steps 1 and 2 are built (see Progress).
 
 ## Why it matters
 
@@ -31,6 +31,19 @@ emulating them; nothing of it is built yet.
   and G-buffer shaders (`PS_DeferredTextured` 602, `PS_MirrorReflectionDeferredTextured`
   587, `PS_Textured` 350, `PS_AlphaPrepass` 279, ...): the pixel shaders of the
   mesh draws.
+
+## Progress (2026-11-27)
+
+- **Step 1 built** (`lower::with_mesh_as_compute`): 8,765 of 8,765 mesh programs
+  translate as compute and make compute pipelines on the Vega
+  (`VICTORY_MESH_AS_COMPUTE=only victory translate shaders.rpf --pipelines`).
+- **Step 2 built** (`emit::mesh_pull_vs`, `lower::with_pulled_pixel`): with the
+  pixel shaders in their pulled form, 12,056 of 12,056 make graphics pipelines
+  behind a pull vertex shader on the Vega, the 4,870 barycentric ones included
+  (`VICTORY_MESH_AS_COMPUTE=pulled`, each pixel shader behind a pull shader
+  whose mesh program writes all it reads: `emit::pull_vs_for_ps`).
+- **Step 3 (the runtime) not started**: the game still drops its mesh draws.
+  The shader cache will carry the compute form's layout (`MeshForm::to_words`).
 
 ## Prior art
 

@@ -585,10 +585,11 @@ fn translate(
 }
 
 fn translate_programs(container: &Container, programs: Vec<NativeProgram>, example: &dyn Fn() -> String, t: &mut Tally, checks: &mut Checks) {
-    // `VICTORY_MESH_AS_COMPUTE=only`: the mesh programs alone.
-    let mesh_only = std::env::var_os("VICTORY_MESH_AS_COMPUTE").is_some_and(|v| v == "only");
+    // `VICTORY_MESH_AS_COMPUTE=only`: the mesh programs alone;
+    // `VICTORY_MESH_AS_COMPUTE=pulled`: the pixel programs alone.
+    let mode = std::env::var("VICTORY_MESH_AS_COMPUTE").unwrap_or_default();
     for p in programs {
-        if mesh_only && p.stage != HwStage::Ms {
+        if (mode == "only" && p.stage != HwStage::Ms) || (mode == "pulled" && p.stage != HwStage::Ps) {
             continue;
         }
         t.programs += 1;
@@ -657,7 +658,13 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                     // (`docs/mesh-emulation.md`), as on a host without mesh shaders.
                     let as_compute = p.stage == HwStage::Ms
                         && std::env::var_os("VICTORY_MESH_AS_COMPUTE").is_some_and(|v| v == "1" || v == "only");
-                    let emitted = if as_compute {
+                    let pulled = p.stage == HwStage::Ps
+                        && std::env::var_os("VICTORY_MESH_AS_COMPUTE").is_some_and(|v| v == "pulled");
+                    let emitted = if pulled {
+                        emit::with_pulled_pixel(|| {
+                            emit::emit_with_retries(container, &p, &program, &s, &i, &r)
+                        })
+                    } else if as_compute {
                         emit::with_mesh_as_compute(|| {
                             emit::emit_with_retries(container, &p, &program, &s, &i, &r)
                         })
@@ -768,6 +775,12 @@ fn check(
             HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
             HwStage::Cs => h.compute_pipeline(&shader).map(drop),
             HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
+            // `VICTORY_MESH_AS_COMPUTE=pulled`: pixel shaders behind a pull vertex shader.
+            HwStage::Ps if std::env::var_os("VICTORY_MESH_AS_COMPUTE").is_some_and(|v| v == "pulled") => {
+                emit::pull_vs_for_ps(&shader.dxil)
+                    .map_err(|e| format!("pull vertex shader: {e}"))
+                    .and_then(|vs| h.pipeline(&vs, &shader).map(drop))
+            }
             _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
         };
         match made {

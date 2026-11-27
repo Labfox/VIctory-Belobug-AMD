@@ -123,7 +123,7 @@ pub use lower::{
     MESH_OUT_SLOT, MeshLayout, host_settings, set_host_max_wave, set_host_min_wave, take_mesh_form,
     with_mesh_as_compute, with_pulled_pixel, set_host_rdna, set_thread_max_wave, set_thread_min_wave,
 };
-pub use pull::{MeshForm, PULLED_BARYCENTRICS, mesh_pull_vs};
+pub use pull::{MeshForm, PULLED_BARYCENTRICS, mesh_pull_vs, pull_vs_for_ps};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,

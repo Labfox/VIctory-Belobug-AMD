@@ -1587,7 +1587,7 @@ pub struct MeshLayout {
 }
 
 impl MeshLayout {
-    fn new(threads: u32, max_vertices: u32, max_primitives: u32, outputs: usize, prims: usize) -> Self {
+    pub(super) fn new(threads: u32, max_vertices: u32, max_primitives: u32, outputs: usize, prims: usize) -> Self {
         let (vertex_dwords, primitive_dwords) = (outputs as u32 * 4, prims as u32 * 4);
         let index_base = max_vertices * vertex_dwords;
         let primitive_base = index_base + max_primitives;

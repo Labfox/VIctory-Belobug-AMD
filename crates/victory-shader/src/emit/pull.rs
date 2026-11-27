@@ -45,6 +45,73 @@ pub struct MeshForm {
     pub(crate) prims: Vec<SigElement>,
 }
 
+impl MeshForm {
+    /// The form as little-endian words, for a cache ([`Self::from_words`]).
+    pub fn to_words(&self) -> Vec<u32> {
+        let l = self.layout;
+        let mut w = vec![
+            l.threads,
+            l.max_vertices,
+            l.max_primitives,
+            self.outputs.len() as u32,
+            self.prims.len() as u32,
+        ];
+        for e in self.outputs.iter().chain(&self.prims) {
+            let name = e.name.as_bytes();
+            w.push(name.len() as u32);
+            w.extend(name.chunks(4).map(|c| {
+                let mut b = [0u8; 4];
+                b[..c.len()].copy_from_slice(c);
+                u32::from_le_bytes(b)
+            }));
+            w.push(e.index);
+            w.push(u32::from_le_bytes([e.kind, e.comp, e.interp, e.cols]));
+            w.push(e.row.map_or(u32::MAX, |r| r));
+            w.push(u32::from_le_bytes([e.col, e.usage, u8::from(e.half), 0]));
+        }
+        w
+    }
+
+    /// [`Self::to_words`] read back; `None` for words that are not one.
+    pub fn from_words(w: &[u32]) -> Option<Self> {
+        let mut it = w.iter().copied();
+        let mut next = || it.next();
+        let (threads, max_vertices, max_primitives) = (next()?, next()?, next()?);
+        let (n_out, n_prim) = (next()? as usize, next()? as usize);
+        let mut all = Vec::new();
+        for _ in 0..n_out.checked_add(n_prim)?.min(4096) {
+            let len = next()? as usize;
+            let mut name = Vec::new();
+            for _ in 0..len.div_ceil(4) {
+                name.extend(next()?.to_le_bytes());
+            }
+            name.truncate(len);
+            let index = next()?;
+            let [kind, comp, interp, cols] = next()?.to_le_bytes();
+            let row = next()?;
+            let [col, usage, half, _] = next()?.to_le_bytes();
+            all.push(SigElement {
+                name: String::from_utf8(name).ok()?,
+                index,
+                kind,
+                comp,
+                interp,
+                row: (row != u32::MAX).then_some(row),
+                col,
+                cols,
+                usage,
+                half: half != 0,
+            });
+        }
+        if all.len() != n_out + n_prim {
+            return None;
+        }
+        let prims = all.split_off(n_out);
+        let layout = MeshLayout::new(threads, max_vertices, max_primitives, all.len(), prims.len());
+        Some(MeshForm { layout, outputs: all, prims })
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Source {
     Vertex(usize),
@@ -67,6 +134,121 @@ pub fn mesh_pull_vs(form: &MeshForm, ps: Option<&[u8]>) -> Result<super::HostSha
         None => Vec::new(),
     };
     build(form, &wanted)
+}
+
+/// Checks: the pull vertex shader of a mesh program that writes every input the pixel shader
+/// `ps` reads (a translated DXIL container), at one vertex and one primitive per group.
+pub fn pull_vs_for_ps(ps: &[u8]) -> Result<super::HostShader, ShaderError> {
+    let c = Container::parse(ps)?;
+    let inputs = match c.part(FourCC::ISG1) {
+        Some(p) => super::signature(p.data)?,
+        None => Vec::new(),
+    };
+    let mut outputs: Vec<SigElement> = inputs
+        .iter()
+        .filter(|e| e.row.is_some() && matches!(e.kind, 0 | 3 | 6 | 7) && !e.name.eq_ignore_ascii_case(PULLED_BARYCENTRICS))
+        .cloned()
+        .collect();
+    if !outputs.iter().any(|e| e.kind == 3) {
+        outputs.push(SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        });
+    }
+    for e in &mut outputs {
+        e.half = false;
+    }
+    let layout = super::lower::MeshLayout::new(64, 64, 64, outputs.len(), 0);
+    build(&MeshForm { layout, outputs, prims: Vec::new() }, &inputs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn element(name: &str, index: u32, kind: u8, row: u32, cols: u8) -> SigElement {
+        SigElement {
+            name: name.into(),
+            index,
+            kind,
+            comp: 9,
+            interp: 2,
+            row: Some(row),
+            col: 0,
+            cols,
+            usage: (1 << cols) - 1,
+            half: false,
+        }
+    }
+
+    fn form() -> MeshForm {
+        let outputs = vec![element("SV_Position", 0, 3, 0, 4), element("TEXCOORD", 3, 0, 1, 2)];
+        let prims = vec![element("MATERIALID", 0, 0, 0, 1)];
+        let layout = MeshLayout::new(64, 64, 126, 2, 1);
+        MeshForm { layout, outputs, prims }
+    }
+
+    #[test]
+    fn a_mesh_form_reads_back_from_its_words() {
+        let f = form();
+        let back = MeshForm::from_words(&f.to_words()).expect("read back");
+        assert_eq!(back.layout, f.layout);
+        assert_eq!(back.outputs, f.outputs);
+        assert_eq!(back.prims, f.prims);
+        assert!(MeshForm::from_words(&f.to_words()[..7]).is_none());
+    }
+
+    #[test]
+    fn a_group_holds_vertices_then_indices_then_primitive_values() {
+        let l = form().layout;
+        assert_eq!(l.index_base, 64 * 8);
+        assert_eq!(l.primitive_base, 64 * 8 + 126);
+        assert_eq!(l.group_dwords, 64 * 8 + 126 + 126 * 4);
+    }
+
+    /// The pixel shader's inputs come out register for register, by semantic, with the
+    /// barycentrics generated and the rasteriser's own values left to it.
+    #[test]
+    fn the_pull_shader_writes_what_the_pixel_shader_reads() {
+        let mut ps = vec![
+            element("SV_Position", 0, 3, 0, 4),
+            element("TEXCOORD", 3, 0, 1, 2),
+            element("MATERIALID", 0, 0, 2, 1),
+            element(PULLED_BARYCENTRICS, 0, 0, 3, 3),
+            element("SV_IsFrontFace", 0, 13, 4, 1),
+        ];
+        ps[2].interp = 1;
+        let vs = build(&form(), &ps).expect("built");
+        let c = Container::parse(&vs.dxil).expect("a container");
+        let out = super::super::signature(c.part(FourCC::OSG1).expect("outputs").data).expect("signature");
+        let names: Vec<_> = out.iter().map(|e| (e.name.as_str(), e.row)).collect();
+        assert_eq!(
+            names,
+            [
+                ("SV_Position", Some(0)),
+                ("TEXCOORD", Some(1)),
+                ("MATERIALID", Some(2)),
+                (PULLED_BARYCENTRICS, Some(3)),
+            ]
+        );
+        assert_eq!(vs.root_srvs, [MESH_OUT_SLOT]);
+    }
+
+    #[test]
+    fn a_primitive_id_from_the_mesh_program_is_refused() {
+        let mut f = form();
+        f.prims.push(element("SV_PrimitiveID", 0, 10, 1, 1));
+        let ps = [element("SV_Position", 0, 3, 0, 4), element("SV_PrimitiveID", 0, 10, 1, 1)];
+        assert!(build(&f, &ps).is_err());
+    }
 }
 
 fn find(list: &[SigElement], e: &SigElement) -> Option<usize> {
