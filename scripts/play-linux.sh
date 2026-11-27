@@ -4,7 +4,11 @@
 # --safe         without the newer, faster ways (the first thing to try when something is wrong)
 # --ray-tracing  the title's own ray-traced indirect light
 # --low-memory   for 16 GB PCs and integrated GPUs: Series S profile, the residency budgets
-#                (VICTORY_RESIDENCY=1) and smaller card buffers, after codec-d/cool_fox's 4 GB profile
+#                (VICTORY_RESIDENCY=1) and smaller card buffers, after codec-d/cool_fox's 4 GB profile;
+#                title memory in place where it is private memory (VICTORY_INPLACE=1, which the
+#                in-place probe shows reads and writes on RADV under vkd3d-proton), and windows of
+#                title memory on a 256 KiB grid with tails (on the Vega: 1.3 GB of title memory
+#                under them at the first world frames instead of 2.3, and the load got further)
 # --build B      target/x86_64-pc-windows-msvc/B (diag, the default, or release); scripts/build-linux.sh makes it
 # Anything after `--` is passed as KEY=VALUE settings: -- VICTORY_PANEL=1
 #
@@ -64,6 +68,7 @@ console=()
 if [[ $low == 1 ]]; then
     console=(--console series-s)
     export VICTORY_RESIDENCY=1 VICTORY_CARD_BUFFERS_MIN_KB=4096 VICTORY_CARD_BUFFERS_MB=256 VICTORY_D3D12_BACKGROUND=0
+    export VICTORY_INPLACE=1 VICTORY_WINDOW_KB=256 VICTORY_WINDOW_TAILS=1
 fi
 for kv in "${more[@]}"; do export "${kv?}"; done
 
