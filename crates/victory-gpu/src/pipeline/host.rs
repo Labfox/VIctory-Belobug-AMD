@@ -501,7 +501,7 @@ impl HostPipeline {
         if compute.is_none() && mesh.is_some() && !victory_shader::emit::host_mesh_shaders() {
             return emulated_mesh(shaders, g);
         }
-        if mesh.is_some() && !host()?.mesh_shaders() {
+        if compute.is_none() && mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
         {
