@@ -239,6 +239,17 @@ pub(crate) extern "system" fn create(
     object::hand_out(ROOT_SIGNATURE, root, iid, &ROOT_SIGNATURE_IIDS, out)
 }
 
+/// The serialized form of one of our root signatures (`this`, as the title
+/// passes it back), for reading its parameters.
+pub(crate) fn blob<'a>(this: This) -> Option<&'a [u8]> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes one of our root signatures; they live while
+    // the title holds them, as it does across the call that passes one.
+    Some(&unsafe { &*this.cast::<RootSignature>() }.blob)
+}
+
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let found = object::is(iid, &ROOT_SIGNATURE_IIDS).then_some(this);
     object::answer(ROOT_SIGNATURE, iid, found, out)

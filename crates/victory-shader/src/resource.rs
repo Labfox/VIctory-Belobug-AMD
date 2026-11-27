@@ -56,6 +56,33 @@ const RAW: [&str; 5] = [
     "an address from a phi",
 ];
 
+/// GFX10 sampler words of the stand-in for samplers a program assembles
+/// in ways the tracker cannot follow ([`sampler_stand_in`]): wrap on every axis, linear magnification, minification and mip
+/// filters (word 2 bits 20-21, 22-23, 26-27), levels 0 to 15.99 (word 1),
+/// and less-or-equal for comparison sampling (word 0 bits 12-14), which
+/// plain sampling ignores.
+pub const STAND_IN_SAMPLER: [u32; 4] = [3 << 12, 0xFFF << 12, 1 << 20 | 1 << 22 | 2 << 26, 0];
+
+/// Whether samplers the tracker cannot follow become [`STAND_IN_SAMPLER`]
+/// (on for the programs of console pipeline descriptions, whose
+/// translation turns it on: `crate::sections`), else refuse the program as
+/// before.
+pub fn sampler_stand_in() -> bool {
+    STAND_IN.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    static STAND_IN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with [`sampler_stand_in`] on.
+pub fn with_sampler_stand_in<T>(f: impl FnOnce() -> T) -> T {
+    let was = STAND_IN.with(|s| s.replace(true));
+    let out = f();
+    STAND_IN.with(|s| s.set(was));
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     /// Dwords `first..` of what the scalar load at `load` reads (see
@@ -234,7 +261,20 @@ pub fn track(
             let mut first_lane = Vec::new();
             let mut offset = Vec::new();
             let mut descriptor = |op: &Operand, role| -> Result<(), ShaderError> {
-                let source = t.descriptor(inst, op, b).map_err(fail)?;
+                let source = match t.descriptor(inst, op, b) {
+                    // A sampler the code assembles in ways no descriptor
+                    // source names (the console descriptions' bindless
+                    // samplers: words out of a buffer, `s_bfm_b64` constants,
+                    // registers reused from texture indices): no host shader
+                    // makes a sampler of words, so a stand-in rather than no
+                    // pipeline.
+                    // shortcut: trilinear, wrap, every mip; the title's own
+                    // filter and addressing are not followed.
+                    Err(_) if role == Role::Sampler && sampler_stand_in() => {
+                        Source::Constant(STAND_IN_SAMPLER.to_vec())
+                    }
+                    other => other.map_err(fail)?,
+                };
                 // A descriptor the code keeps per lane ([`Tracer::lane_copies`])
                 // is the same in every lane: its loop is lowered as it stands
                 // and needs no proof.

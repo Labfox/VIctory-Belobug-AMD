@@ -510,14 +510,32 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     let granules = (u32_at(packet, PACKET_RSRC1)? & 0x3F) + 1;
     let vgprs = (granules * if wave64 { 4 } else { 8 }).min(256) as u16;
     let threads = |i: usize| u16_at(packet, PACKET_THREADS + 2 * i).map(u32::from);
+    let (layout, used) = metadata_records(meta.get(FSPX_RECORDS..).unwrap_or(&[]), &|_| None)?;
+    Ok(NativeProgram {
+        stage: HwStage::Cs,
+        wave64,
+        vgprs,
+        layout,
+        used,
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: u32_at(packet, PACKET_RSRC2)?,
+            threads: [threads(0)?, threads(1)?, threads(2)?],
+        }),
+        code: code.to_vec(),
+    })
+}
+
+/// The 32-byte records of a program's metadata (FSPX kind 7 from +0x18, or
+/// a console pipeline description's stage metadata from +0x10): the
+/// resources the code reads (0x41) and where their root parameters arrive;
+/// view declarations (0x42) are skipped, the hash (0x43) ends them.
+pub(crate) fn metadata_records(
+    records: &[u8],
+    constants: &dyn Fn(u8) -> Option<u32>,
+) -> Result<(Vec<RootParam>, Vec<UsedResource>), ShaderError> {
     let mut layout: Vec<RootParam> = Vec::new();
     let mut used = Vec::new();
-    for e in meta
-        .get(FSPX_RECORDS..)
-        .unwrap_or(&[])
-        .as_chunks::<FSPX_RECORD>()
-        .0
-    {
+    for e in records.as_chunks::<FSPX_RECORD>().0 {
         match e[0] {
             0x41 => {}
             0x42 => continue,
@@ -546,6 +564,9 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             RootType::Descriptor => 2,
             // The code holds its words; no user data.
             RootType::ImmediateSampler => 0,
+            // Root constants: as many SGPRs as the root signature gives the
+            // parameter values.
+            RootType::Constants => constants(u.slot).ok_or(Malformed("root constants of an unknown count"))?,
             _ => return Err(Malformed("an FSPX resource of an unknown root type")),
         };
         if sgprs > 0 && !layout.iter().any(|p| p.slot == u.slot) {
@@ -560,18 +581,7 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         }
         used.push(u);
     }
-    Ok(NativeProgram {
-        stage: HwStage::Cs,
-        wave64,
-        vgprs,
-        layout,
-        used,
-        io: StageIo::Cs(ComputeIo {
-            rsrc2: u32_at(packet, PACKET_RSRC2)?,
-            threads: [threads(0)?, threads(1)?, threads(2)?],
-        }),
-        code: code.to_vec(),
-    })
+    Ok((layout, used))
 }
 
 fn u16_at(data: &[u8], at: usize) -> Result<u16, ShaderError> {
@@ -748,6 +758,164 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+/// The `FSSM` blob of one program, as [`native_programs`] reads it (kind
+/// 0x0c of an `XDAT` index): the inverse of `programs`, for programs that
+/// reach us without a container (a console pipeline description's stages,
+/// `crate::sections`). Vertex, pixel and mesh programs; stage data that the
+/// reader skips is left zero.
+pub fn fssm(p: &NativeProgram) -> Vec<u8> {
+    const HEAD: usize = 0x68;
+    let stage_len = match p.stage {
+        HwStage::Ps => PS_PATCHES + MRTS * PATCH_BYTES,
+        HwStage::Ms => MS_INFO + 8,
+        HwStage::Cs => CS_THREADS + 12,
+        _ => VS_OUTPUT_COUNT + 4,
+    };
+    let record = HEAD;
+    let e = record + RECORD_SIZE as usize;
+    let layout_at = e + stage_len;
+    let used_at = layout_at + ENTRY_SIZE as usize * p.layout.len();
+    let code_at = (used_at + ENTRY_SIZE as usize * p.used.len()).next_multiple_of(256);
+    let mut out = vec![0u8; code_at + p.code.len()];
+    let put32 = |out: &mut Vec<u8>, at: usize, v: u32| out[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    let put64 = |out: &mut Vec<u8>, at: usize, v: u64| out[at..at + 8].copy_from_slice(&v.to_le_bytes());
+    put64(&mut out, 0, GRAPHICS_SLOT_COUNT);
+    for (stage, at) in SLOTS {
+        put64(&mut out, at, if stage == p.stage { record as u64 } else { ABSENT });
+    }
+    put64(&mut out, record, code_at as u64);
+    put64(&mut out, record + 8, p.code.len() as u64);
+    put32(&mut out, record + RECORD_FLAGS, if p.wave64 { 0 } else { FLAG_WAVE32 });
+    put64(&mut out, record + RECORD_LAYOUT, layout_at as u64);
+    put64(&mut out, record + RECORD_USED, used_at as u64);
+    put32(&mut out, record + RECORD_COUNTS, p.layout.len() as u32);
+    put32(&mut out, record + RECORD_COUNTS + 4, p.used.len() as u32);
+    put32(&mut out, record + RECORD_REGS, u32::from(p.vgprs) & 0x3FF);
+    let usage = |u: Usage| match u {
+        Usage::Generic => 6,
+        Usage::ClipDistance => 7,
+        Usage::Other(n) => n,
+    };
+    let vs_outputs = |out: &mut Vec<u8>, outputs: &[VsOutput]| {
+        for (i, o) in outputs.iter().take(MAX_SEMANTICS as usize).enumerate() {
+            let at = e + VS_OUTPUTS + 6 * i;
+            let flags = u8::from(o.fp16) | u8::from(o.pack2) << 1;
+            out[at..at + 6].copy_from_slice(&[usage(o.usage), o.row, o.param, o.row, 0, flags]);
+        }
+        put32(out, e + VS_OUTPUT_COUNT, outputs.len().min(MAX_SEMANTICS as usize) as u32);
+    };
+    match &p.io {
+        StageIo::Ps { inputs, input_addr, db_shader_control, patches } => {
+            for (i, x) in inputs.iter().take(MAX_SEMANTICS as usize).enumerate() {
+                let at = e + PS_INPUTS + 8 * i;
+                let flags = u8::from(x.flat) | u8::from(x.fp16) << 3 | u8::from(x.pack2) << 4;
+                out[at..at + 8].copy_from_slice(&[usage(x.usage), x.row, x.mask, x.attr, 0, x.row2, 0, flags]);
+            }
+            put32(&mut out, e + PS_INPUT_COUNT, inputs.len().min(MAX_SEMANTICS as usize) as u32);
+            put32(&mut out, e + PS_INPUT_ADDR, *input_addr);
+            put32(&mut out, e + PS_DB_SHADER_CONTROL, *db_shader_control);
+            let size = patches.iter().map(|x| x.code.len()).max().unwrap_or(0);
+            put32(&mut out, e + PS_PATCH_SIZE, size as u32);
+            for mrt in 0..MRTS {
+                let at = e + PS_PATCHES + mrt * PATCH_BYTES;
+                match patches.iter().find(|x| usize::from(x.mrt) == mrt) {
+                    Some(x) => {
+                        put32(&mut out, at, x.offset);
+                        let full = at + 4 + PATCH_FULL * PATCH_SLOT_DWORDS * 4;
+                        for (i, w) in x.code.iter().enumerate() {
+                            put32(&mut out, full + 4 * i, *w);
+                        }
+                    }
+                    None => put32(&mut out, at, u32::MAX),
+                }
+            }
+        }
+        StageIo::Vs { inputs, outputs } => {
+            for (i, x) in inputs.iter().take(MAX_SEMANTICS as usize).enumerate() {
+                let at = e + VS_INPUTS + 5 * i;
+                out[at..at + 5].copy_from_slice(&[usage(x.usage), x.row, x.mask, x.vgpr, 3]);
+            }
+            put32(&mut out, e + VS_INPUT_COUNT, inputs.len().min(MAX_SEMANTICS as usize) as u32);
+            vs_outputs(&mut out, outputs);
+        }
+        StageIo::Ms(ms) => {
+            vs_outputs(&mut out, &ms.outputs);
+            put32(&mut out, e + MS_CLIP_CNTL, ms.clip_cntl);
+            put32(&mut out, record + RECORD_LDS, ms.lds_bytes);
+            let half = |v: u32| (v.min(0xFFFF) as u16).to_le_bytes();
+            out[e + MS_INFO..e + MS_INFO + 2].copy_from_slice(&half(ms.threads));
+            out[e + MS_INFO + 2..e + MS_INFO + 4].copy_from_slice(&half(ms.max_vertices));
+            out[e + MS_INFO + 4..e + MS_INFO + 6].copy_from_slice(&half(ms.max_primitives));
+            out[e + MS_INFO + 7] = ms.topology;
+        }
+        StageIo::Cs(cs) => {
+            put32(&mut out, e + CS_RSRC2, cs.rsrc2);
+            for (i, n) in cs.threads.iter().enumerate() {
+                put32(&mut out, e + CS_THREADS + 4 * i, *n);
+            }
+        }
+        StageIo::None => {}
+    }
+    let root_raw = |r: RootType| match r {
+        RootType::Constants => 0,
+        RootType::Descriptor => 1,
+        RootType::Table => 3,
+        RootType::ImmediateSampler => 4,
+        RootType::ResourceHeap => 5,
+        RootType::SamplerHeap => 6,
+        RootType::Other(n) => n,
+    };
+    for (i, l) in p.layout.iter().enumerate() {
+        let at = layout_at + ENTRY_SIZE as usize * i;
+        put32(&mut out, at, root_raw(l.root));
+        put32(&mut out, at + 4, l.table_offset_dwords);
+        put32(&mut out, at + 8, l.sgprs);
+        put32(&mut out, at + 12, l.base_register);
+        out[at + 16] = l.user_data;
+        out[at + 17] = l.slot;
+    }
+    for (i, u) in p.used.iter().enumerate() {
+        let at = used_at + ENTRY_SIZE as usize * i;
+        out[at] = match u.kind {
+            ResourceType::Srv => 0,
+            ResourceType::Sampler => 1,
+            ResourceType::Cbv => 2,
+            ResourceType::Uav => 3,
+            ResourceType::Other(n) => n,
+        };
+        out[at + 1] = root_raw(u.root) as u8;
+        put32(&mut out, at + 4, u.table_offset_dwords);
+        put32(&mut out, at + 8, u.lower_bound);
+        put32(&mut out, at + 12, u.stride);
+        out[at + 16] = u.dwords;
+        out[at + 17] = u.user_data;
+        out[at + 18] = u.slot;
+    }
+    out[code_at..].copy_from_slice(&p.code);
+    let mut blob = Vec::with_capacity(FSSM_HEADER + out.len());
+    blob.extend_from_slice(b"FSSM");
+    blob.extend_from_slice(&FSSM_VERSION.to_le_bytes());
+    blob.extend_from_slice(&(out.len() as u64).to_le_bytes());
+    blob.extend_from_slice(&out);
+    blob
+}
+
+/// A `DXIL` part holding only an `XDAT` index with `fssm` (kind 0x0c), as
+/// [`native_programs`] reads it.
+pub fn dxil_part_of_fssm(fssm: &[u8]) -> Vec<u8> {
+    let data_at = XDAT_OFFSET + 12 + 12;
+    let mut part = vec![0u8; data_at];
+    part[XDAT_OFFSET..XDAT_OFFSET + 4].copy_from_slice(b"XDAT");
+    part[XDAT_OFFSET + 4..XDAT_OFFSET + 8].copy_from_slice(&1u32.to_le_bytes());
+    part[XDAT_OFFSET + 8..XDAT_OFFSET + 12].copy_from_slice(&0x24u32.to_le_bytes());
+    let entry = XDAT_OFFSET + 12;
+    part[entry..entry + 4].copy_from_slice(&KIND_NATIVE_RAW.to_le_bytes());
+    part[entry + 4..entry + 8].copy_from_slice(&(data_at as u32).to_le_bytes());
+    part[entry + 8..entry + 12].copy_from_slice(&(fssm.len() as u32).to_le_bytes());
+    part.extend_from_slice(fssm);
+    part
 }
 
 /// The entries of `size` bytes from `at`, with their count at `count_at`.
@@ -1270,5 +1438,98 @@ mod tests {
         let mut bad_adler = good.clone();
         *bad_adler.last_mut().unwrap() ^= 1;
         assert!(unpack(&bad_adler).is_err());
+    }
+}
+
+#[cfg(test)]
+mod fssm_tests {
+    use super::*;
+
+    fn round_trip(p: NativeProgram) {
+        let part = dxil_part_of_fssm(&fssm(&p));
+        let back = native_programs(&part).expect("parses");
+        assert_eq!(back, vec![p]);
+    }
+
+    fn base(stage: HwStage, io: StageIo) -> NativeProgram {
+        NativeProgram {
+            stage,
+            wave64: true,
+            vgprs: 40,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 8,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Cbv,
+                root: RootType::Table,
+                table_offset_dwords: 8,
+                lower_bound: 0x1b,
+                stride: 0,
+                dwords: 4,
+                user_data: 8,
+                slot: 0,
+            }],
+            io,
+            code: (0..64u8).collect(),
+        }
+    }
+
+    #[test]
+    fn a_pixel_program_reads_back() {
+        let input = |row, attr, mask| PsInput {
+            usage: Usage::Generic,
+            row,
+            mask,
+            attr,
+            flat: attr == 1,
+            fp16: false,
+            pack2: false,
+            row2: 0,
+        };
+        round_trip(base(
+            HwStage::Ps,
+            StageIo::Ps {
+                inputs: vec![input(1, 0, 0xf), input(2, 1, 0x3)],
+                input_addr: 0x8802,
+                db_shader_control: 0,
+                patches: vec![ExportPatch { mrt: 0, offset: 4, code: vec![1, 2, 3] }],
+            },
+        ));
+    }
+
+    #[test]
+    fn a_mesh_program_reads_back() {
+        let mut p = base(
+            HwStage::Ms,
+            StageIo::Ms(MeshIo {
+                outputs: (0..5)
+                    .map(|n| VsOutput { usage: Usage::Generic, row: n + 1, param: n, fp16: false, pack2: false })
+                    .collect(),
+                clip_cntl: 0,
+                threads: 128,
+                max_vertices: 128,
+                max_primitives: 128,
+                topology: 2,
+                lds_bytes: 10752,
+            }),
+        );
+        p.wave64 = false;
+        round_trip(p);
+    }
+
+    #[test]
+    fn a_vertex_program_reads_back() {
+        round_trip(base(
+            HwStage::Vs,
+            StageIo::Vs {
+                inputs: vec![VsInput { usage: Usage::Generic, row: 0, mask: 0x7, vgpr: 4 }],
+                outputs: vec![VsOutput { usage: Usage::Generic, row: 1, param: 0, fp16: true, pack2: false }],
+            },
+        ));
     }
 }

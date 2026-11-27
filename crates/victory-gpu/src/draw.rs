@@ -1352,6 +1352,25 @@ impl State {
             (Some(Root::Constants(c)), RootType::Constants) => {
                 c.get(dword as usize).copied().unwrap_or(0)
             }
+            // A root constant the shader reads a descriptor through
+            // (`victory_shader::sections`): a GPU descriptor handle of the
+            // title's, its 32-bit address in a bound heap, given as a table's
+            // value is, its byte offset in that heap.
+            (Some(Root::Constants(c)), RootType::Table) => {
+                let handle = u64::from(c.get(dword as usize).copied().unwrap_or(0));
+                match self.heap_of(handle).or_else(|| {
+                    // A heap above 4 GiB: the one whose low 32 bits hold it.
+                    self.heaps.iter().filter(|&&h| h != 0).map(|&h| crate::descriptor::heap(h as This)).find(|h| {
+                        h.index((h.start & !0xFFFF_FFFF) | handle).is_some()
+                    })
+                }) {
+                    Some(heap) => (handle as u32).wrapping_sub(heap.start as u32),
+                    None => {
+                        once!(handle = format_args!("{handle:#x}"), "a descriptor address in a root constant outside the bound heaps");
+                        0
+                    }
+                }
+            }
             // The host's own ([`Self::host_word`]): no root argument.
             (_, RootType::Other(_)) => 0,
             _ => {

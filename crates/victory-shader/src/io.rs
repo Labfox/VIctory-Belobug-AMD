@@ -285,11 +285,15 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             // v_writelane_b32, v_movreld_b32, DPP that skips lanes) and
             // partial-EXEC writes pass; check those too if a mesh program
             // writes v5 that way.
-            let per_lane = p.blocks.iter().flat_map(|b| &b.insts).find(|i| {
+            // Read where EXEC was just set to the first lane alone, the value
+            // is the first lane's: the programs of console pipeline
+            // descriptions (`crate::sections`) pass it on through LDS so.
+            let per_lane = p.blocks.iter().enumerate().flat_map(|(b, k)| k.insts.iter().enumerate().map(move |(n, i)| (b, n, i))).find(|&(b, n, i)| {
                 i.read(Reg::V(5)).is_some_and(|v| group.contains(&v))
                     && i.name() != "v_readfirstlane_b32"
                     && (i.write(Reg::V(5)).is_none() || operand_reads(p, i).contains(&Reg::V(5)))
-            });
+                    && !first_lane_alone(p, b, n)
+            }).map(|(_, _, i)| i);
             if let Some(i) = per_lane {
                 return Err(unsupported(
                     i.machine.offset,
@@ -336,6 +340,17 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         inputs: inputs.clone(),
         initialized_sgprs: match &native.io {
             StageIo::Cs(cs) => Some(cs.initialized_sgprs()),
+            // A mesh program (one merged stage): the 8 system SGPRs, then the
+            // user SGPRs its root parameters arrive in.
+            StageIo::Ms(_) => Some(
+                native
+                    .layout
+                    .iter()
+                    .map(|p| native.stage.user_sgpr(p.user_data).saturating_add(p.sgprs.min(64) as u8))
+                    .max()
+                    .unwrap_or(8)
+                    .max(8),
+            ),
             _ => None,
         },
         ..Io::default()
@@ -648,6 +663,31 @@ impl Halves<'_> {
         }
         Ok(())
     }
+}
+
+
+/// Whether EXEC holds the first lane alone before instruction `n` of block
+/// `b`: the last write to it, looking back through single predecessors, is
+/// `s_mov_b64 exec, 1` (or `s_mov_b32 exec_lo, 1`).
+fn first_lane_alone(p: &Program, mut b: usize, mut n: usize) -> bool {
+    use crate::ir::EXEC;
+    for _ in 0..16 {
+        for i in p.blocks[b].insts[..n].iter().rev() {
+            if i.write(Reg::S(EXEC)).is_none() && i.write(Reg::S(EXEC + 1)).is_none() {
+                continue;
+            }
+            return matches!(i.name(), "s_mov_b64" | "s_mov_b32")
+                && matches!(&i.fields, Fields::Sop { src, .. } if src.first() == Some(&Operand::Const(129)));
+        }
+        match p.blocks[b].preds.as_slice() {
+            [q] => {
+                b = *q;
+                n = p.blocks[b].insts.len();
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 #[cfg(test)]

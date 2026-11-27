@@ -784,6 +784,94 @@ pub(crate) extern "system" fn create_compute_sections(
     crate::device::unknown_pipeline::<0x218>(this, desc.cast(), iid, out)
 }
 
+/// Device method 0x1c8: a graphics pipeline from the stages of native code
+/// a console pipeline description holds (`victory_shader::sections`): the
+/// root signature (word 0), the register packet (words 1-2), a header
+/// (3-4), then seven stage slots of (code, size, metadata, size) from word
+/// 5: slot 0 the pixel program, 1 a vertex program, 2 a mesh program. Made
+/// into containers and handed out as `create_stream` does a mesh pipeline;
+/// a description the containers cannot be made of, or one of whose
+/// shaders does not translate, stays refused, as before
+/// (`device::unknown_pipeline`): the title then draws with others.
+///
+/// shortcut: on only with `VICTORY_1C8=1` until a run has shown what the
+/// pipelines draw (run 34: 7,132 of the 10,277 descriptions in the first
+/// 2.5 minutes were mesh + pixel ones, drawing the world).
+pub(crate) extern "system" fn create_graphics_sections(
+    this: This,
+    desc: *const u8,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_1C8").is_some_and(|v| v == "1"));
+    #[cfg(windows)]
+    if on && let Some(shaders) = sections_shaders(desc) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static MADE: AtomicU32 = AtomicU32::new(0);
+        let n = MADE.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 4 || n.is_power_of_two() {
+            tracing::info!(made = n, ?shaders, "a graphics pipeline from a console description (device method 0x1c8)");
+        }
+        return hand_out(shaders, None, iid, out);
+    }
+    #[cfg(not(windows))]
+    let _ = on;
+    crate::device::unknown_pipeline::<0x1c8>(this, desc, iid, out)
+}
+
+/// The shaders of a 0x1c8 description, or `None` (logged, the first of
+/// each reason and then at powers of two).
+#[cfg(windows)]
+fn sections_shaders(desc: *const u8) -> Option<Vec<Arc<Shader>>> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let mut head = [0u8; 21 * 8];
+    if desc.is_null() || !crate::host::read_into(desc, &mut head) {
+        return None;
+    }
+    let w = |i: usize| u64::from_le_bytes(head[i * 8..i * 8 + 8].try_into().unwrap_or_default());
+    let block = |at: u64, size: u64| -> Option<Vec<u8>> {
+        if at < 0x10000 || size == 0 || size > 1 << 20 {
+            return None;
+        }
+        let mut bytes = vec![0u8; size as usize];
+        crate::host::read_into(at as *const u8, &mut bytes).then_some(bytes)
+    };
+    let packet = block(w(1), w(2))?;
+    let slot = |s: usize| Some((block(w(5 + 4 * s), w(6 + 4 * s))?, block(w(7 + 4 * s), w(8 + 4 * s))?));
+    let [pixel, vertex, mesh] = [0, 1, 2].map(slot);
+    fn as_slot(s: &Option<(Vec<u8>, Vec<u8>)>) -> Option<victory_shader::sections::Slot<'_>> {
+        s.as_ref().map(|(code, meta)| victory_shader::sections::Slot { code, meta })
+    }
+    let root = crate::root::blob(w(0) as This).unwrap_or(&[]);
+    match victory_shader::sections::containers(root, &packet, as_slot(&pixel), as_slot(&vertex), as_slot(&mesh)) {
+        Ok(containers) => {
+            let shaders: Vec<Arc<Shader>> = containers.iter().map(|(stage, c)| shader(stage, c)).collect();
+            // Only pipelines whose every shader translates: refused, the
+            // title draws those objects another way (run 36, handing out
+            // 273 mesh programs that did not translate: the character's
+            // body, the walls' textures and the window went missing).
+            if let Some(failed) = shaders.iter().find(|s| s.translated().is_none()) {
+                if let Some(dir) = std::env::var_os("VICTORY_1C8_FAILED") {
+                    let dir = std::path::PathBuf::from(dir);
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::fs::write(dir.join(format!("{}.{}.cdxil", failed.hash, failed.stage)), &failed.container);
+                }
+                return None;
+            }
+            Some(shaders)
+        }
+        Err(e) => {
+            static REFUSED: AtomicU32 = AtomicU32::new(0);
+            let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::warn!(refused = n, error = %e, "a console pipeline description refused (device method 0x1c8)");
+            }
+            None
+        }
+    }
+}
+
 /// Device method 0x1f0: the plain compute description plus console
 /// extensions `(desc, extension count, extensions, iid, out)`.
 /// shortcut: the extensions (console shader settings) are ignored, as is

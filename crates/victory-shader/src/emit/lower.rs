@@ -2520,7 +2520,15 @@ impl<'a> Lower<'a> {
         let inst = &self.x.p.blocks[b].insts[i];
         for &(_, w) in &inst.writes {
             let val = if self.section_out.contains(&w) {
-                let shape = self.sections[&b][&start].shapes.get(&w).copied();
+                // A lane an earlier section left, read inside this one (a
+                // wave minimum, then a maximum in the next section that reads
+                // the minimum's last lane), else what this one leaves.
+                let shape = self.sections[&b]
+                    .iter()
+                    .filter(|(s, _)| **s < start)
+                    .find_map(|(_, s)| s.reads.get(&w))
+                    .or_else(|| self.sections[&b][&start].shapes.get(&w))
+                    .copied();
                 let own = self.own_bits.totals.contains(&w);
                 match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(sh, own)) {
                     Ok(x) => Val::I32(x),
@@ -3015,7 +3023,22 @@ impl<'a> Lower<'a> {
                 self.inst(b, i)?;
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     for j in i + 1..end {
-                        self.section_inst(b, j, i);
+                        // Scalar arithmetic on scalars no lane mask touches:
+                        // as anywhere (the section's own simulation follows
+                        // lanes only).
+                        let inst = &p.blocks[b].insts[j];
+                        let scalar = matches!(inst.fields, Fields::Sop { .. })
+                            && !inst.name().contains("exec")
+                            && inst.reads.iter().chain(&inst.writes).all(|&(r, _)| match r {
+                                Reg::S(c) => c != EXEC && c != EXEC + 1,
+                                Reg::Scc => true,
+                                Reg::V(_) => false,
+                            });
+                        if scalar {
+                            self.inst(b, j)?;
+                        } else {
+                            self.section_inst(b, j, i);
+                        }
                     }
                     i = end;
                     continue;
@@ -3179,6 +3202,29 @@ impl<'a> Lower<'a> {
                 let w = self.s.m.bin(self.s.entry, Bin::LShr, f, shift);
                 let k24 = self.s.m.i32(24);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Shl, w, k24));
+            }
+            // POS_FIXED_PT: the pixel's integer x in the low half, y in the
+            // high half, from the position's (pixel centres at .5).
+            Input::FixedPosition => {
+                let xy = [0u8, 1].map(|c| match self.input(Input::Position(c)) {
+                    Val::I32(bits) => Ok(bits),
+                    Val::Missing(w) => Err(w),
+                    Val::Bit(_) => Err("a pixel system input"),
+                });
+                let (x, y) = match xy {
+                    [Ok(x), Ok(y)] => (x, y),
+                    [Err(w), _] | [_, Err(w)] => return Val::Missing(w),
+                };
+                let e = self.s.entry;
+                let i32t = self.s.t.i32;
+                let [x, y] = [x, y].map(|bits| {
+                    let f = self.as_float(bits);
+                    self.s.m.cast(e, Cast::FpToUi, f, i32t)
+                });
+                let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
+                let x = self.s.m.bin(e, Bin::And, x, low);
+                let y = self.s.m.bin(e, Bin::Shl, y, k16);
+                return Val::I32(self.s.m.bin(e, Bin::Or, x, y));
             }
             _ => return Val::Missing("a pixel system input"),
         };
@@ -3458,13 +3504,16 @@ impl<'a> Lower<'a> {
             _ => return Val::Missing("a root descriptor"),
         }
         let index = u32::from(rp.user_data) + dword - self.user_first();
+        // A part of a root parameter (`crate::sections::split_addresses`):
+        // the host reads its value at the parameter's dword it starts at.
+        let at = if rp.root == RootType::Table { dword + rp.table_offset_dwords } else { dword };
         self.user_reads.insert(
             index,
             UserData {
                 index,
                 slot: rp.slot,
                 root: rp.root,
-                dword,
+                dword: at,
             },
         );
         Val::I32(self.user_at(index))
@@ -4867,6 +4916,32 @@ impl<'a> Lower<'a> {
                 let hi = self.s.m.i32((k >> 32) as u32);
                 Ok(self.lane_bit(at, lo, Some(hi)))
             }
+            // A mesh program: its console lane is its thread in the group
+            // modulo the wave (the waves take the group's threads in order,
+            // as the program's own lane ids from s3 and `v_mbcnt` say).
+            // `exec = 1` around what only the first lane does (console
+            // pipeline descriptions, `crate::sections`).
+            Atom::Constant(k) if self.s.mesh.is_some() => {
+                let flat = self.mesh_thread();
+                let wave = if self.x.native.wave64 { 64 } else { 32 };
+                let c = at;
+                let (mask, k31, k32, one, z) = (
+                    self.s.m.i32(wave - 1),
+                    self.s.m.i32(31),
+                    self.s.m.i32(32),
+                    self.s.m.i32(1),
+                    self.s.m.i32(0),
+                );
+                let lane = self.s.m.bin(c, Bin::And, flat, mask);
+                let lo = self.s.m.i32(k as u32);
+                let hi = self.s.m.i32((k >> 32) as u32);
+                let low = self.s.m.cmp(c, pred::IULT, lane, k32);
+                let word = self.s.m.select(c, low, lo, hi);
+                let sh = self.s.m.bin(c, Bin::And, lane, k31);
+                let t = self.s.m.bin(c, Bin::LShr, word, sh);
+                let t = self.s.m.bin(c, Bin::And, t, one);
+                Ok(self.s.m.cmp(c, pred::NE, t, z))
+            }
             Atom::Opaque(_) => Err("an opaque lane mask"),
             Atom::Constant(_) => Err("a constant lane mask"),
         }
@@ -5137,6 +5212,22 @@ impl<'a> Lower<'a> {
         let t = self.s.m.bin(at, Bin::LShr, word, sh);
         let t = self.s.m.bin(at, Bin::And, t, one);
         self.s.m.cmp(at, pred::NE, t, z)
+    }
+
+    /// A lane mask `s_cselect` makes of -1 and 0 (every lane or none): the
+    /// SCC it reads, and whether set SCC gives every lane.
+    fn uniform_mask(&self, mask: Value) -> Option<(Value, bool)> {
+        let inst = self.x.p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.writes.iter().any(|w| w.1 == mask))?;
+        if !inst.name().starts_with("s_cselect_b") {
+            return None;
+        }
+        let Fields::Sop { src, .. } = &inst.fields else { return None };
+        let set = match src.as_slice() {
+            [Operand::Const(193), Operand::Const(128)] => true,
+            [Operand::Const(128), Operand::Const(193)] => false,
+            _ => return None,
+        };
+        Some((inst.read(Reg::Scc)?, set))
     }
 
     /// The value of the high dword of the wave64 register pair whose low
@@ -6797,6 +6888,23 @@ impl<'a> Lower<'a> {
                     _ => Bin::AShr,
                 };
                 (self.s.m.bin(c, op, a, b), None)
+            }
+            "s_pack_ll_b32_b16" | "s_pack_lh_b32_b16" | "s_pack_hh_b32_b16" => {
+                // The low (l) or high (h) half of src0 in the low half, of
+                // src1 in the high half; no SCC.
+                let (a, b) = (src32(self, 0)?, src32(self, 1)?);
+                let (k16, low, high) = (self.s.m.i32(16), self.s.m.i32(0xFFFF), self.s.m.i32(0xFFFF_0000));
+                let lo = if name.as_bytes()[7] == b'h' {
+                    self.s.m.bin(c, Bin::LShr, a, k16)
+                } else {
+                    self.s.m.bin(c, Bin::And, a, low)
+                };
+                let hi = if name.as_bytes()[8] == b'h' {
+                    self.s.m.bin(c, Bin::And, b, high)
+                } else {
+                    self.s.m.bin(c, Bin::Shl, b, k16)
+                };
+                (self.s.m.bin(c, Bin::Or, lo, hi), None)
             }
             "s_lshl1_add_u32" | "s_lshl2_add_u32" | "s_lshl3_add_u32" | "s_lshl4_add_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -9575,7 +9683,20 @@ impl<'a> Lower<'a> {
                         self.cross_lane(false)?;
                         self.lane_bit(c, lo, hi)
                     }
-                    None => return Err(UNTRACKED),
+                    // Every lane or none, by SCC: `s_cselect_b64 vcc, -1, 0`
+                    // (or 0, -1) after a scalar test.
+                    None => match mask.and_then(|m| self.uniform_mask(m)) {
+                        Some((scc, set)) => {
+                            let Val::Bit(bit) = self.get(scc)? else { return Err(UNTRACKED) };
+                            if set {
+                                bit
+                            } else {
+                                let t = self.s.m.bool(true);
+                                self.s.m.bin(c, Bin::Xor, bit, t)
+                            }
+                        }
+                        None => return Err(UNTRACKED),
+                    },
                 };
                 if v.abs != 0 || v.neg != 0 {
                     let (a, bb) = (f(self, 0)?, f(self, 1)?);
@@ -13076,12 +13197,28 @@ impl<'a> Lower<'a> {
             .exports
             .get(&(b, i))
             .ok_or("an export I/O raising did not see")?;
-        if e.compressed {
+        // Compressed: two f16 values per dword, channel k in half k % 2 of
+        // the dword it names (`exp mrt<n> ... compr`, an FP16 render target
+        // with no 32-bit export patch: console pipeline descriptions'
+        // programs, `crate::sections`).
+        if e.compressed && !matches!(e.target, Target::Color(_)) {
             return Err("a compressed export");
         }
         let guard = self.guard(b, i)?;
         let mesh = self.s.mesh.is_some();
         let c = self.cur;
+        // A pixel export before the last, under a branch: stored whatever
+        // the guard, as the lanes the last export keeps are the ones that
+        // count (console descriptions' G-buffer programs export their
+        // targets inside the branch around a discard).
+        // shortcut: a lane that skips such an export and lives on gets the
+        // value it would have exported; only for those programs
+        // (`crate::resource::sampler_stand_in`, on for them alone).
+        let guard = if guard.is_some() && self.s.pixel && !e.done && !mesh && crate::resource::sampler_stand_in() {
+            None
+        } else {
+            guard
+        };
         if let Some(g) = guard
             && !mesh
         {
@@ -13208,7 +13345,10 @@ impl<'a> Lower<'a> {
                 Target::Primitive => return Err("a primitive export"),
             };
             if let Some((id, col)) = found {
-                stores.push((id, col, value, None));
+                if e.compressed && outputs[id].comp != 9 {
+                    return Err("a compressed export to an integer target");
+                }
+                stores.push((id, col, value, e.compressed.then_some(ch % 2 == 1)));
             }
         }
         fn elements<'l>(l: &'l mut Lower, primitive: bool) -> &'l mut Vec<SigElement> {

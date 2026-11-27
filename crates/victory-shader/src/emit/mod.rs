@@ -425,6 +425,12 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 }
 
 fn translate_retried(container: &[u8]) -> Result<HostShader, ShaderError> {
+    // A console pipeline description's program (`crate::sections`).
+    if Container::parse(container).is_ok_and(|c| c.part(crate::sections::MARKER).is_some())
+        && !crate::resource::sampler_stand_in()
+    {
+        return crate::resource::with_sampler_stand_in(|| translate_retried(container));
+    }
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))

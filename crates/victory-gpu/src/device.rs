@@ -369,6 +369,10 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
+    #[cfg(windows)]
+    if SLOT == 0x1c8 {
+        census_1c8(desc, calls);
+    }
     if calls <= 4 || calls.is_power_of_two() {
         // Sixteen 64-bit words at `at`, read through the kernel: neither
         // pointer is known to be mapped.
@@ -463,6 +467,128 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
     E_NOTIMPL
 }
 
+/// Device method 0x1c8's descriptions, one line per distinct pipeline (by
+/// its code): how many there are, and what they draw. A description is the
+/// root signature (w0), the register packet (w1, w2: 0x184 bytes), a header
+/// (w3, w4: 0xbc bytes, the input layout's semantic names from +0x4c) and
+/// seven stage slots of (code, size, metadata, size) from w5: slot 0 the
+/// pixel shader, slot 1 the vertex shader. `SPI_SHADER_COL_FORMAT` is at
+/// packet +0x70, a nibble per render target.
+#[cfg(windows)]
+fn census_1c8(desc: *const u8, calls: u32) {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<HashMap<[u8; 32], u32>>> = Mutex::new(None);
+    let mut head = [0u8; 33 * 8];
+    if desc.is_null() || !crate::host::read_into(desc, &mut head) {
+        return;
+    }
+    let w = |i: usize| u64::from_le_bytes(head[i * 8..i * 8 + 8].try_into().unwrap_or_default());
+    let block = |at: u64, size: u64| -> Option<Vec<u8>> {
+        if at < 0x10000 || size == 0 || size > 1 << 20 {
+            return None;
+        }
+        let mut bytes = vec![0u8; size as usize];
+        crate::host::read_into(at as *const u8, &mut bytes).then_some(bytes)
+    };
+    let ps = block(w(5), w(6));
+    let vs = block(w(9), w(10));
+    let mut key = blake3::Hasher::new();
+    key.update(ps.as_deref().unwrap_or(&[]));
+    key.update(&[0xff]);
+    key.update(vs.as_deref().unwrap_or(&[]));
+    let key = *key.finalize().as_bytes();
+    let distinct = {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = seen.get_or_insert_with(HashMap::new);
+        let n = seen.len() as u32;
+        let entry = seen.entry(key).or_insert(0);
+        *entry += 1;
+        if *entry > 1 {
+            // Asked again for one seen: counted, logged at powers of two.
+            if entry.is_power_of_two() {
+                tracing::info!(calls, again = *entry, key = %hex16(&key), "0x1c8 census: the same pipeline asked for again");
+            }
+            return;
+        }
+        n + 1
+    };
+    let packet = block(w(1), w(2)).unwrap_or_default();
+    let word = |b: &[u8], at: usize| b.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let col_format = word(&packet, 0x70);
+    let targets = (0..8).filter(|i| col_format >> (4 * i) & 0xf != 0).count();
+    // The semantic names: runs of capital letters and digits in the header
+    // from +0x4c.
+    let header = block(w(3), w(4)).unwrap_or_default();
+    let mut names = Vec::new();
+    let mut run = String::new();
+    for &b in header.get(0x4c..).unwrap_or(&[]) {
+        if b.is_ascii_uppercase() || (b.is_ascii_digit() || b == b'_') && !run.is_empty() {
+            run.push(b as char);
+        } else {
+            if run.len() >= 3 {
+                names.push(std::mem::take(&mut run));
+            }
+            run.clear();
+        }
+    }
+    let other_slots = (2..7).filter(|s| w(5 + 4 * s) != 0).count();
+    // Each filled slot: index, code bytes, metadata bytes.
+    let slots: Vec<(usize, u64, u64)> = (0..7).filter(|s| w(5 + 4 * s) != 0).map(|s| (s, w(6 + 4 * s), w(8 + 4 * s))).collect();
+    // `VICTORY_PIPELINE_DUMP=<folder>`: the first eight of each shape (by
+    // filled slots and render target count) whole, every block in hex.
+    if let Some(dir) = std::env::var_os("VICTORY_PIPELINE_DUMP") {
+        use std::fmt::Write as _;
+        static SHAPES: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None);
+        let shape = format!("s{}-t{targets}", slots.iter().map(|s| s.0.to_string()).collect::<String>());
+        let n = {
+            let mut shapes = SHAPES.lock().unwrap_or_else(|e| e.into_inner());
+            let n = shapes.get_or_insert_with(HashMap::new).entry(shape.clone()).or_insert(0);
+            *n += 1;
+            *n
+        };
+        if n <= 8 {
+            let mut text = format!("slot 0x1c8 distinct {distinct} call {calls} shape {shape}\n");
+            for (i, word) in head.as_chunks::<8>().0.iter().enumerate() {
+                let _ = writeln!(text, "w{i} {:#x}", u64::from_le_bytes(*word));
+            }
+            let mut put = |name: String, at: u64, size: u64| {
+                let hex = block(at, size).map_or_else(|| "unread".to_owned(), |b| b.iter().map(|b| format!("{b:02x}")).collect());
+                let _ = writeln!(text, "block {name} {at:#x}+{size:#x}: {hex}");
+            };
+            put("w1".into(), w(1), w(2));
+            put("w3".into(), w(3), w(4));
+            for &(s, size, msize) in &slots {
+                put(format!("w{}", 5 + 4 * s), w(5 + 4 * s), size);
+                put(format!("w{}", 7 + 4 * s), w(7 + 4 * s), msize);
+            }
+            let path = std::path::Path::new(&dir).join(format!("1c8-{shape}-{n}.txt"));
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(&path, text);
+        }
+    }
+    tracing::info!(
+        distinct,
+        calls,
+        key = %hex16(&key),
+        ps_bytes = ps.as_ref().map_or(0, Vec::len),
+        vs_bytes = vs.as_ref().map_or(0, Vec::len),
+        ps_meta = w(8),
+        vs_meta = w(12),
+        col_format = format_args!("{col_format:#x}"),
+        targets,
+        semantics = ?names,
+        other_slots,
+        slots = ?slots,
+        "0x1c8 census: a new pipeline"
+    );
+}
+
+#[cfg(windows)]
+fn hex16(bytes: &[u8]) -> String {
+    bytes.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
 /// The host device's state: the console's device is removed when the host's is
 /// (VIctory 13185f5: the default answer, E_NOTIMPL, reads as a lost device).
 extern "system" fn removed_reason(_: This) -> HRESULT {
@@ -513,7 +639,7 @@ static FUNCTIONS: Table<160> = {
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
-    f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
+    f[57] = crate::pipeline::create_graphics_sections as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
     f[67] = pipeline::create_compute_sections as *const (); // 0x218
