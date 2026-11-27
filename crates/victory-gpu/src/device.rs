@@ -415,6 +415,42 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
             .unwrap_or_default();
         #[cfg(not(windows))]
         let sections: Vec<String> = Vec::new();
+        // `VICTORY_PIPELINE_DUMP=<folder>`: the first six descriptions of
+        // each method in full, a text file each: the words, every (pointer,
+        // size) block whole, the 0x160 bytes at word 34 and 0x60 at word 47.
+        #[cfg(windows)]
+        if calls <= 6
+            && let Some(dir) = std::env::var_os("VICTORY_PIPELINE_DUMP")
+            && let Some(w) = description.as_ref()
+        {
+            use std::fmt::Write as _;
+            let hex = |at: usize, size: usize| -> String {
+                let mut bytes = vec![0u8; size];
+                if at > 0x10000 && crate::host::read_into(at as *const u8, &mut bytes) {
+                    bytes.iter().map(|b| format!("{b:02x}")).collect()
+                } else {
+                    "unread".into()
+                }
+            };
+            let mut text = String::new();
+            let _ = writeln!(text, "slot {SLOT:#x} call {calls}");
+            for (i, word) in w.iter().enumerate() {
+                let _ = writeln!(text, "w{i} {word:#x}");
+            }
+            for i in 1..w.len().saturating_sub(1) {
+                if w[i] >= 0x10000 && w[i] < 1 << 47 && w[i + 1] > 0 && w[i + 1] < 1 << 20 {
+                    let _ = writeln!(text, "block w{i} {:#x}+{:#x}: {}", w[i], w[i + 1], hex(w[i] as usize, w[i + 1] as usize));
+                }
+            }
+            for (i, size) in [(34usize, 0x160usize), (47, 0x60)] {
+                if let Some(&at) = w.get(i) {
+                    let _ = writeln!(text, "at w{i} {at:#x}+{size:#x}: {}", hex(at as usize, size));
+                }
+            }
+            let path = std::path::Path::new(&dir).join(format!("{SLOT:x}-{calls}.txt"));
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(&path, text);
+        }
         tracing::warn!(
             slot = format_args!("{:#x}", SLOT),
             calls,

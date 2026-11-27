@@ -1159,7 +1159,75 @@ unsafe fn cost(p: &mut Probe, rig: &mut Rig, memory: &dyn Fn() -> Option<[u64; 4
             let speed = rig.copy_ms(&buffer, bytes as u64).ok();
             p.lines.push(format!("cost, for comparison: the card copies {mb} MB out of a shared buffer of today's kind in {} ms", ms(speed)));
         }
+        cpu_reads(p, &rig.device, bytes);
     }
+}
+
+/// How fast the CPU reads `bytes` out of plain memory and out of buffers of
+/// the heaps host copies use (copied out, then compared), in GB/s: under
+/// Wine most of a frame's CPU time went to copying and comparing, stalled
+/// on its loads.
+unsafe fn cpu_reads(p: &mut Probe, device: &ID3D12Device, bytes: usize) {
+    let mut out = vec![1u8; bytes];
+    let mut other = vec![2u8; bytes];
+    let time = |f: &mut dyn FnMut()| {
+        let mut best = f64::MAX;
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            f();
+            best = best.min(started.elapsed().as_secs_f64());
+        }
+        bytes as f64 / best / 1e9
+    };
+    let mut line = String::from("CPU reads, GB/s (copy out, compare):");
+    let src = vec![3u8; bytes];
+    let c = time(&mut || out.copy_from_slice(&src));
+    let k = time(&mut || assert!(std::hint::black_box(&src[..]) != std::hint::black_box(&other[..])));
+    line.push_str(&format!(" plain memory {c:.1}, {k:.1};"));
+    let kinds: [(&str, D3D12_HEAP_PROPERTIES); 3] = [
+        (
+            "custom write-back L0 (shared buffers)",
+            D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            },
+        ),
+        ("upload", D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() }),
+        ("readback", D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }),
+    ];
+    for (name, heap) in kinds {
+        let flags = if heap.Type == D3D12_HEAP_TYPE_CUSTOM { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE };
+        let state = if heap.Type == D3D12_HEAP_TYPE_UPLOAD {
+            D3D12_RESOURCE_STATE_GENERIC_READ
+        } else if heap.Type == D3D12_HEAP_TYPE_READBACK {
+            D3D12_RESOURCE_STATE_COPY_DEST
+        } else {
+            D3D12_RESOURCE_STATE_COMMON
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: plain creation and mapping.
+        let made = unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer_desc(bytes as u64, flags), state, None, &mut buffer)
+                .and_then(|()| buffer.as_ref().ok_or_else(windows::core::Error::empty)?.Map(0, None, Some(&mut data)))
+        };
+        if made.is_err() || data.is_null() {
+            line.push_str(&format!(" {name} not made;"));
+            continue;
+        }
+        // SAFETY: the mapping holds `bytes` bytes.
+        let mapped = unsafe { std::slice::from_raw_parts_mut(data.cast::<u8>(), bytes) };
+        mapped.fill(4);
+        let c = time(&mut || out.copy_from_slice(mapped));
+        other.copy_from_slice(&out);
+        other[bytes - 1] ^= 1;
+        let k = time(&mut || assert!(std::hint::black_box(&mapped[..]) != std::hint::black_box(&other[..])));
+        line.push_str(&format!(" {name} {c:.1}, {k:.1};"));
+    }
+    p.lines.push(line);
 }
 
 // The census: which of the title memory that has host copies today could
