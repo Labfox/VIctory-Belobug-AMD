@@ -864,7 +864,7 @@ pub(crate) fn own_view_shared(device: &ID3D12Device) -> bool {
     let mut p = Probe::default();
     let Ok(mut rig) = Rig::new(device) else { return false };
     // SAFETY: memory of the probe's own, made and released there.
-    unsafe { section(&mut p, &mut rig) };
+    unsafe { section(&mut p, &mut rig, true) };
     p.own_view_shared
 }
 
@@ -896,7 +896,7 @@ pub(crate) fn probe(device: &ID3D12Device, memory: &dyn Fn() -> Option<[u64; 4]>
     // address used lies inside it.
     unsafe {
         private(&mut p, &mut rig);
-        section(&mut p, &mut rig);
+        section(&mut p, &mut rig, false);
         if mb > 0 {
             cost(&mut p, &mut rig, memory, mb);
         }
@@ -992,7 +992,14 @@ unsafe fn private(p: &mut Probe, rig: &mut Rig) {
 
 /// A section and a view of it in a placeholder, as `xmem` maps physical
 /// pages: reserved (as it is made today) and committed.
-unsafe fn section(p: &mut Probe, rig: &mut Rig) {
+///
+/// `own_view_only`: no more than the view of ours (renderer port #1's
+/// form). What follows it unmaps a view under a heap of the section and
+/// has the card write there: with a libdrm that lets the card take pages
+/// of a file, vkd3d-proton opens that heap on pages of the process too,
+/// and the kernel refuses the list (-EFAULT): the device is lost (runs 40
+/// to 45, where port #1's check at the start was this).
+unsafe fn section(p: &mut Probe, rig: &mut Rig, own_view_only: bool) {
     const SIZE: usize = 32 * K64;
     // SAFETY (the whole function): the sections, placeholder and views
     // made below.
@@ -1061,6 +1068,15 @@ unsafe fn section(p: &mut Probe, rig: &mut Rig) {
                 drop(opened);
                 mem::UnmapViewOfFile(ours);
             }
+        }
+        if own_view_only {
+            if !view.Value.is_null() {
+                mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER);
+            }
+            mem::VirtualFree(hole.cast(), 0, mem::MEM_RELEASE);
+            mem::VirtualFree(hole.add(8 * K64).cast(), 0, mem::MEM_RELEASE);
+            windows_sys::Win32::Foundation::CloseHandle(handle);
+            return;
         }
         let opened = open(&rig.device, From::Section(handle as usize));
         p.lines.push(format!("a section made committed (OpenExistingHeapFromFileMapping): {}", hr(&opened)));
@@ -1609,6 +1625,23 @@ pub(crate) mod tests {
         }
     }
 
+    /// Port #1's check at the start, on the card (`--ignored`): it says
+    /// whether views are shared, and the device lives on after it.
+    #[test]
+    #[ignore]
+    fn card_own_view_check_leaves_the_device() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("a card");
+        let device = device.expect("a device");
+        let shared = own_view_shared(&device);
+        // SAFETY: a plain query.
+        let removed = unsafe { device.GetDeviceRemovedReason() };
+        eprintln!("own view shared: {shared}; device removed reason {removed:?}");
+        assert!(removed.is_ok(), "the check removed the device");
+    }
+
     /// As renderer port #1 opens the title's graphics memory, on the card
     /// (`--ignored`): a committed section of `VICTORY_BIG_MB` (194), a view
     /// of the title's and one of ours, the heap opened on ours, the card
@@ -1631,7 +1664,14 @@ pub(crate) mod tests {
             let handle = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, (whole >> 32) as u32, whole as u32, std::ptr::null());
             assert!(!handle.is_null());
             let title = mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, 0, size).Value.cast::<u8>();
-            let ours = mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, 0, size).Value as usize;
+            let ours = match std::env::var("VICTORY_BIG_OURS_AT").ok().and_then(|v| usize::from_str_radix(v.trim_start_matches("0x"), 16).ok()) {
+                Some(at) => {
+                    let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+                    mem::MapViewOfFile3(handle, process, at as *const _, 0, size, 0, mem::PAGE_READWRITE, std::ptr::null_mut(), 0).Value as usize
+                }
+                None => mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, 0, size).Value as usize,
+            };
+            eprintln!("big view: ours at {ours:#x}, the title's at {:#x}", title as usize);
             assert!(!title.is_null() && ours != 0);
             // Touch only a little of it, as a fresh heap is.
             fill(title, K64, 5);

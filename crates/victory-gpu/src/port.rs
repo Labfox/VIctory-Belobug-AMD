@@ -244,6 +244,12 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
                 view = format_args!("{view:#x}"),
                 "renderer port 1: a stretch of the title's graphics memory opened as a host heap through a view of ours"
             );
+            // Run 40 and 42: the kernel refused the first list after this
+            // (-EFAULT), the check's own read too.
+            if std::env::var("VICTORY_PORT_CHECK").is_ok_and(|v| v.trim() == "1") {
+                scan_region(device, view, bytes as usize);
+                check_region(device, &heap, bytes);
+            }
             // shortcut: the view stays mapped for good (the heap holds its
             // pages while anything names it).
             Ok(Region { start: first, end: first + bytes, heap })
@@ -253,6 +259,56 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
             Err((5, format!("refused by the host: {e}")))
         }
     }
+}
+
+/// `VICTORY_PORT_CHECK=1`, first: the view opened again in slices of
+/// 8 MB, each read by the card on a queue of its own, until one fails: the
+/// part of the region the kernel will not take (runs 40, 42, 44).
+fn scan_region(device: &ID3D12Device, view: usize, bytes: usize) {
+    const SLICE: usize = 8 << 20;
+    let Ok(mut rig) = crate::inplace::Rig::new(device) else { return };
+    let mut at = 0;
+    while at < bytes {
+        let n = SLICE.min(bytes - at);
+        // What Windows says of the slice's pages, for the log.
+        // SAFETY: plain data filled in by the query.
+        let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        unsafe { mem::VirtualQuery((view + at) as *const _, &mut info, size_of_val(&info)) };
+        let read = crate::inplace::open(device, crate::inplace::From::Part(view + at, n)).and_then(|heap| {
+            let buffer = crate::inplace::place(device, &heap, 0, n as u64)?;
+            rig.fetch(&buffer, 0, 64 << 10).map(|_| ())
+        });
+        let ok = read.is_ok();
+        tracing::warn!(
+            offset = format_args!("{at:#x}"),
+            n,
+            ok,
+            error = ?read.err(),
+            state = format_args!("{:#x}", info.State),
+            protect = format_args!("{:#x}", info.Protect),
+            kind = format_args!("{:#x}", info.Type),
+            region = format_args!("{:#x}+{:#x}", info.BaseAddress as usize, info.RegionSize),
+            "renderer port 1: a slice of the view read by the card"
+        );
+        if !ok {
+            return;
+        }
+        at += n;
+    }
+}
+
+/// `VICTORY_PORT_CHECK=1`: a buffer over the whole region read by the card
+/// at once, on a queue of its own: a region the kernel will not take
+/// fails here, before any list of the title's names it.
+fn check_region(device: &ID3D12Device, heap: &ID3D12Heap, bytes: u64) {
+    let checked = crate::inplace::Rig::new(device).and_then(|mut rig| {
+        let buffer = crate::inplace::place(device, heap, 0, bytes)?;
+        rig.fetch(&buffer, 0, 64 << 10).map(|_| ())
+    });
+    // SAFETY: a plain query.
+    let removed = unsafe { device.GetDeviceRemovedReason() };
+    tracing::warn!(?checked, ?removed, "renderer port 1: the card read the new region on a queue of its own");
 }
 
 /// Whether every page of `[at, at + len)` is committed.
@@ -425,6 +481,89 @@ mod tests {
             crate::inplace::views_gone(base as usize, 8 * K);
             mem::VirtualFree(hole.cast(), 0, mem::MEM_RELEASE);
             mem::VirtualFree(hole.add(3 * K).cast(), 0, mem::MEM_RELEASE);
+            windows_sys::Win32::Foundation::CloseHandle(section);
+        }
+    }
+
+    /// As run 40 met it, on the card (`--ignored`): one committed section of
+    /// all the title's physical pages (6.1 GB, as `xmem` makes it under
+    /// Wine), five views of consecutive pages of it in one placeholder
+    /// reservation (the title's 185 MB of graphics memory, below 4 GiB when
+    /// the reservation lands there), and a buffer of 174 MB placed in the
+    /// stretch through a view of ours; the card reads and writes it, then a
+    /// list runs that names only another buffer of ours.
+    #[test]
+    #[ignore]
+    fn card_the_title_graphics_memory_in_place() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        const K: usize = 64 << 10;
+        const MB: usize = 1 << 20;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("a card");
+        let device = device.expect("a device");
+        let whole: u64 = std::env::var("VICTORY_BIG_SECTION_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(6250) << 20;
+        let parts: [usize; 5] = [16 * MB, 32 * MB, 8 * MB, 128 * MB + 64 * K * 3, 1 * MB];
+        let total: usize = parts.iter().sum();
+        // SAFETY (the whole test): the section, placeholder and views made here.
+        unsafe {
+            let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+            let section = mem::CreateFileMappingW(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                mem::PAGE_READWRITE | mem::SEC_COMMIT,
+                (whole >> 32) as u32,
+                whole as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            // Below 4 GiB where the reservation can be had there, as the title's is.
+            let want = std::env::var("VICTORY_BIG_AT").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0x9_3e0_000);
+            let mut hole = mem::VirtualAlloc2(process, want as *const _, total, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0).cast::<u8>();
+            if hole.is_null() {
+                hole = mem::VirtualAlloc2(process, std::ptr::null(), total, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0).cast::<u8>();
+            }
+            assert!(!hole.is_null());
+            eprintln!("title reservation at {:#x}, {} MB", hole as usize, total >> 20);
+            let mut at = 0usize;
+            let mut views = Vec::new();
+            for (i, &n) in parts.iter().enumerate() {
+                if i + 1 < parts.len() {
+                    mem::VirtualFree(hole.add(at).cast(), n, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER);
+                }
+                let view = mem::MapViewOfFile3(section, process, hole.add(at).cast(), at as u64, n, mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
+                assert!(!view.Value.is_null(), "{}", std::io::Error::last_os_error());
+                crate::inplace::title_memory_view(view.Value as usize, n, section as usize, at as u64);
+                views.push(view);
+                at += n;
+            }
+            // The title writes a little here and there, as a fresh heap is.
+            for off in (0..total).step_by(8 * MB) {
+                *hole.add(off) = 1;
+            }
+            let base = hole as u64;
+            let (start, len) = (base + 11 * MB as u64, 174 * MB as u64);
+            let placed = place_in(&device, start, len).unwrap_or_else(|e| panic!("not placed: {e:?}"));
+            let mut rig = crate::inplace::Rig::new(&device).unwrap();
+            for probe in [0u64, len / 2, len - K as u64] {
+                let at = (start + probe) as *mut u8;
+                for (i, b) in std::slice::from_raw_parts_mut(at, K).iter_mut().enumerate() {
+                    *b = (i * 7 + probe as usize) as u8;
+                }
+                let got = rig.fetch(&placed.buffer, placed.bias + probe, K);
+                let same = got.as_ref().is_ok_and(|g| g == std::slice::from_raw_parts(at, K));
+                eprintln!("the card reads the title's bytes at +{probe:#x}: {same} ({:?})", got.err());
+            }
+            let stored = rig.store(&placed.buffer, placed.bias + 5 * MB as u64, &[0x5a; 256]);
+            let shows = std::slice::from_raw_parts((start + 5 * MB as u64) as *const u8, 256).iter().all(|&b| b == 0x5a);
+            eprintln!("the card's write shows in the title's view: {shows} ({stored:?})");
+            eprintln!("device removed reason: {:?}", device.GetDeviceRemovedReason());
+            drop(placed);
+            forget(base as usize, total);
+            for view in views {
+                mem::UnmapViewOfFile2(process, view, mem::MEM_PRESERVE_PLACEHOLDER);
+            }
+            crate::inplace::views_gone(base as usize, total);
             windows_sys::Win32::Foundation::CloseHandle(section);
         }
     }
