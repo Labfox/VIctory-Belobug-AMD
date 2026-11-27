@@ -314,6 +314,50 @@ fn texture_address(texture: &ID3D12Resource, desc: &D3D12_RESOURCE_DESC) -> Opti
     }
 }
 
+/// For the memory line: the memory of ours alive in the book, by kind (its
+/// name with numbers and addresses left out), largest first: kind, bytes,
+/// count; then the objects whose address could not be told (textures on a
+/// card whose descriptors are not decoded), by format and flags: count.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn census() -> (Vec<(String, u64, u64)>, Vec<(String, u64)>) {
+    if !on() {
+        return (Vec::new(), Vec::new());
+    }
+    let kind = |what: &str| -> String {
+        let mut out = String::new();
+        let mut word = String::new();
+        let flush = |word: &mut String, out: &mut String| {
+            let numeric = word.chars().any(|c| c.is_ascii_digit())
+                && word.trim_start_matches("0x").chars().all(|c| c.is_ascii_hexdigit() || c == '+' || c == 'x');
+            out.push_str(if numeric { "#" } else { word });
+            word.clear();
+        };
+        for c in what.chars() {
+            if c.is_whitespace() || c == ',' || c == '[' || c == ']' || c == '(' || c == ')' {
+                flush(&mut word, &mut out);
+                out.push(c);
+            } else {
+                word.push(c);
+            }
+        }
+        flush(&mut word, &mut out);
+        out
+    };
+    with(|b| {
+        let mut by: HashMap<String, (u64, u64)> = HashMap::new();
+        for e in b.live.values() {
+            let k = by.entry(kind(&e.what)).or_default();
+            k.0 += e.size;
+            k.1 += 1;
+        }
+        let mut list: Vec<(String, u64, u64)> = by.into_iter().map(|(k, (bytes, n))| (k, bytes, n)).collect();
+        list.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+        let mut unknown: Vec<(String, u64)> = b.unknown.iter().map(|(k, &n)| (k.clone(), n)).collect();
+        unknown.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+        (list, unknown)
+    })
+}
+
 /// `resource` was made; `what` it is (a name given later replaces it).
 pub(crate) fn made(resource: &ID3D12Resource, what: impl FnOnce() -> String) {
     if !on() {

@@ -879,6 +879,22 @@ fn log_memory() {
     {
         let [textures, staging] = pool;
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+        let (kinds, unknown) = crate::book::census();
+        if !kinds.is_empty() {
+            let text: Vec<String> = kinds
+                .iter()
+                .take(14)
+                .map(|(k, bytes, n)| format!("{k}: {n} {:.0} MB", mb(*bytes)))
+                .collect();
+            let all: u64 = kinds.iter().map(|k| k.1).sum();
+            let unknown: Vec<String> = unknown.iter().take(6).map(|(k, n)| format!("{k}: {n}")).collect();
+            tracing::info!(
+                "memory of ours by kind (the book; VICTORY_BOOK=0: none): {:.0} MB in all; {}; with no address told: {}",
+                mb(all),
+                text.join("; "),
+                unknown.join("; ")
+            );
+        }
         let [held, empty, holes, small, resting, blocks, empties, n_holes, pieces] = crate::pool::census();
         tracing::info!(
             "texture blocks: {blocks} blocks, {pieces} textures holding {:.0} MB; free: {:.0} MB in {empties} empty blocks, {:.0} MB in {n_holes} holes of blocks that hold a texture ({:.0} MB of it in holes under 1 MiB), {:.0} MB resting",
