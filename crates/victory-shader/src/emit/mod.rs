@@ -94,6 +94,7 @@ mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
+mod pull;
 mod rect;
 mod sampler;
 mod shader;
@@ -119,8 +120,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{
-    host_settings, set_host_max_wave, set_host_min_wave, set_host_rdna, set_thread_max_wave, set_thread_min_wave,
+    MESH_OUT_SLOT, MeshLayout, host_settings, set_host_max_wave, set_host_min_wave, take_mesh_form,
+    with_mesh_as_compute, with_pulled_pixel, set_host_rdna, set_thread_max_wave, set_thread_min_wave,
 };
+pub use pull::{MeshForm, PULLED_BARYCENTRICS, mesh_pull_vs};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
@@ -817,8 +820,12 @@ fn emit_program(
         mesh_stride,
     })?;
     let wave_size = l.wave_size;
+    let stage = match native.stage {
+        HwStage::Ms if l.mesh_layout.is_some() => HwStage::Cs,
+        s => s,
+    };
     let shader = HostShader {
-        stage: native.stage,
+        stage,
         dxil: l.dxil,
         user_data: l.user_data,
         static_samplers: l

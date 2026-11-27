@@ -580,7 +580,12 @@ fn translate(
 }
 
 fn translate_programs(container: &Container, programs: Vec<NativeProgram>, example: &dyn Fn() -> String, t: &mut Tally, checks: &mut Checks) {
+    // `VICTORY_MESH_AS_COMPUTE=only`: the mesh programs alone.
+    let mesh_only = std::env::var_os("VICTORY_MESH_AS_COMPUTE").is_some_and(|v| v == "only");
     for p in programs {
+        if mesh_only && p.stage != HwStage::Ms {
+            continue;
+        }
         t.programs += 1;
         match victory_shader::spill::build(&p) {
             Ok(program) => {
@@ -643,7 +648,18 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    match emit::emit_with_retries(container, &p, &program, &s, &i, &r) {
+                    // `VICTORY_MESH_AS_COMPUTE=1`: mesh programs in their compute form
+                    // (`docs/mesh-emulation.md`), as on a host without mesh shaders.
+                    let as_compute = p.stage == HwStage::Ms
+                        && std::env::var_os("VICTORY_MESH_AS_COMPUTE").is_some_and(|v| v == "1" || v == "only");
+                    let emitted = if as_compute {
+                        emit::with_mesh_as_compute(|| {
+                            emit::emit_with_retries(container, &p, &program, &s, &i, &r)
+                        })
+                    } else {
+                        emit::emit_with_retries(container, &p, &program, &s, &i, &r)
+                    };
+                    match emitted {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
                             *counter(t, p.stage, 1) += 1;

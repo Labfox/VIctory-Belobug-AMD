@@ -59,6 +59,8 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    /// A mesh program translated as compute ([`with_mesh_as_compute`]): its outputs' layout.
+    pub mesh_layout: Option<MeshLayout>,
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
@@ -367,6 +369,9 @@ struct Lower<'a> {
     /// the wave's operations see only the console's lanes. (Barriers: an AMD wave waits at a
     /// group barrier while any of its lanes runs, as for the threads past a count.)
     padded: bool,
+    /// With [`with_mesh_as_compute`], a mesh program's: its layout and the byte offset of its
+    /// group's outputs.
+    mesh_out: Option<(MeshLayout, V)>,
     wave_base: Option<V>,
     /// A partial final group (`USER_DISPATCH_THREADS_X`) whose console waves are two host
     /// waves: the threads past the count stay for the exchange's group barriers, so they
@@ -1525,6 +1530,80 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// a wave-wide result as data for the whole console wave (a tile's maximum,
 /// say, with one wave per thread group) gets its half's result. It is used
 /// only for programs that do not translate otherwise.
+/// Translates a mesh program as a compute program for a host without mesh shaders
+/// (`docs/mesh-emulation.md`): lowered as the mesh program it is, but its outputs (vertices,
+/// primitives' indices, per-primitive values) are stored into the root UAV
+/// [`MESH_OUT_SLOT`] in the [`MeshLayout`] of its group, and it is emitted as a compute
+/// shader of the same group. The layout of the last program translated so is
+/// [`take_mesh_layout`]'s.
+pub fn with_mesh_as_compute<R>(f: impl FnOnce() -> R) -> R {
+    let was = MESH_AS_COMPUTE.replace(true);
+    let r = f();
+    MESH_AS_COMPUTE.set(was);
+    r
+}
+
+/// The compute form of the last mesh program translated as compute on this thread.
+pub fn take_mesh_form() -> Option<super::pull::MeshForm> {
+    MESH_FORM.take()
+}
+
+/// Translates pixel shaders to be drawn behind [`super::mesh_pull_vs`]: barycentrics are
+/// read from the [`super::PULLED_BARYCENTRICS`] inputs that shader writes, not from
+/// `SV_Barycentrics` (which hosts before RDNA 2 lack).
+pub fn with_pulled_pixel<R>(f: impl FnOnce() -> R) -> R {
+    let was = PULLED_PIXEL.replace(true);
+    let r = f();
+    PULLED_PIXEL.set(was);
+    r
+}
+
+thread_local! {
+    static MESH_AS_COMPUTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PULLED_PIXEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MESH_FORM: std::cell::Cell<Option<super::pull::MeshForm>> = const { std::cell::Cell::new(None) };
+}
+
+/// The root parameter (and `u<slot>` in the root-CBV space) of a mesh program's outputs when
+/// it runs as compute: past every root parameter the title's layouts have.
+pub const MESH_OUT_SLOT: u8 = 63;
+
+/// Where a mesh program run as compute stores its outputs, in dwords from its group's first
+/// (group `g` at `g * group_dwords`): vertex `v`'s output row `r` column `c` at
+/// `v * vertex_dwords + r * 4 + c`; primitive `p`'s indices at `index_base + p`
+/// (`i0 | i1 << 10 | i2 << 20`; all 0, a triangle of no area, for one culled or never
+/// written); its row `r` column `c` at `primitive_base + p * primitive_dwords + r * 4 + c`.
+/// Rows are those of the mesh program's output and primitive signatures, in their order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshLayout {
+    pub threads: u32,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    pub vertex_dwords: u32,
+    pub primitive_dwords: u32,
+    pub index_base: u32,
+    pub primitive_base: u32,
+    pub group_dwords: u32,
+}
+
+impl MeshLayout {
+    fn new(threads: u32, max_vertices: u32, max_primitives: u32, outputs: usize, prims: usize) -> Self {
+        let (vertex_dwords, primitive_dwords) = (outputs as u32 * 4, prims as u32 * 4);
+        let index_base = max_vertices * vertex_dwords;
+        let primitive_base = index_base + max_primitives;
+        MeshLayout {
+            threads,
+            max_vertices,
+            max_primitives,
+            vertex_dwords,
+            primitive_dwords,
+            index_base,
+            primitive_base,
+            group_dwords: primitive_base + max_primitives * primitive_dwords,
+        }
+    }
+}
+
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     let was = LOCAL_WAVES.replace(true);
     let r = f();
@@ -2177,6 +2256,7 @@ impl<'a> Lower<'a> {
             pair: None,
             halves,
             padded,
+            mesh_out: None,
             partial_active: None,
             wave_base: None,
             flat: None,
@@ -2937,7 +3017,18 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        if let Some((layout, _)) = self.mesh_out {
+            // Emitted as the compute shader of the same group: no signatures, no mesh state.
+            self.s.mesh = None;
+            MESH_FORM.set(Some(super::pull::MeshForm {
+                layout,
+                outputs: std::mem::take(&mut self.s.outputs),
+                prims: std::mem::take(&mut self.s.prims),
+            }));
+        }
+        let mesh_layout = self.mesh_out.map(|m| m.0);
         Ok(Lowered {
+            mesh_layout,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -3248,6 +3339,9 @@ impl<'a> Lower<'a> {
         }
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
+        if PULLED_PIXEL.get() {
+            return self.pulled_barycentric(mode, index);
+        }
         let bary = |e: &SigElement| e.kind == 28;
         let id = match self
             .s
@@ -3285,6 +3379,45 @@ impl<'a> Lower<'a> {
         e.row = None;
         e.interp = mode;
         self.s.flags |= flags::BARYCENTRICS;
+        self.load_any_input(id, index + 1)
+    }
+
+    /// [`Self::barycentric`] behind the pull vertex shader: weight `index + 1` of the
+    /// [`super::PULLED_BARYCENTRICS`] input of `mode` (index 0 perspective, 1 not), an
+    /// ordinary interpolated input in a row of its own.
+    fn pulled_barycentric(&mut self, mode: u8, index: u8) -> Val {
+        let name = super::PULLED_BARYCENTRICS;
+        let semantic = u32::from(matches!(mode, 4 | 5 | 7));
+        let found = self
+            .s
+            .inputs
+            .iter()
+            .position(|e| e.kind == 0 && e.name == name && e.index == semantic);
+        let id = match found {
+            Some(id) => id,
+            None => {
+                let row = self
+                    .s
+                    .inputs
+                    .iter()
+                    .filter_map(|e| e.row)
+                    .max()
+                    .map_or(0, |r| r + 1);
+                self.s.inputs.push(SigElement {
+                    name: name.into(),
+                    index: semantic,
+                    kind: 0,
+                    comp: 9,
+                    interp: mode,
+                    row: Some(row),
+                    col: 0,
+                    cols: 3,
+                    usage: 0,
+                    half: false,
+                });
+                self.s.inputs.len() - 1
+            }
+        };
         self.load_any_input(id, index + 1)
     }
 
@@ -5317,8 +5450,25 @@ impl<'a> Lower<'a> {
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
-        self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        if MESH_AS_COMPUTE.get() {
+            // (the counts are the maxima: nothing to set)
+            let layout = MeshLayout::new(
+                threads,
+                mesh.max_vertices,
+                mesh.max_primitives,
+                self.s.outputs.len(),
+                self.s.prims.len(),
+            );
+            let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else {
+                unreachable!()
+            };
+            let bytes = self.s.m.i32(layout.group_dwords * 4);
+            let base = self.s.m.bin(e, Bin::Mul, group, bytes);
+            self.mesh_out = Some((layout, base));
+        } else {
+            self.s
+                .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        }
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
@@ -5337,17 +5487,37 @@ impl<'a> Lower<'a> {
             let guard = ((pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
-            self.s.op(
-                self.cur,
-                "emitIndices",
-                Attr::NoUnwind,
-                void,
-                169,
-                &[index, z, z, z],
-            );
+            if let Some((layout, _)) = self.mesh_out {
+                let k = self.s.m.i32(layout.index_base);
+                let at = self.s.m.bin(self.cur, Bin::Add, k, index);
+                self.mesh_out_store(at, z);
+            } else {
+                self.s.op(
+                    self.cur,
+                    "emitIndices",
+                    Attr::NoUnwind,
+                    void,
+                    169,
+                    &[index, z, z, z],
+                );
+            }
             self.end_guarded(at, &[]);
         }
         Ok(())
+    }
+
+    /// With [`with_mesh_as_compute`]: `x` into dword `dword` of this group's outputs.
+    fn mesh_out_store(&mut self, dword: V, x: V) {
+        let (_, base) = self.mesh_out.expect("a mesh program run as compute");
+        let c = self.cur;
+        let four = self.s.m.i32(4);
+        let byte = self.s.m.bin(c, Bin::Mul, dword, four);
+        let byte = self.s.m.bin(c, Bin::Add, base, byte);
+        let h = self.s.root_uav_handle(MESH_OUT_SLOT);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let args = [h, byte, iu, x, iu, iu, iu, self.s.m.i8(1), four];
+        let void = self.s.t.void;
+        self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
     }
 
     /// Mesh: the thread's index in the group, which is its vertex and
@@ -13081,6 +13251,22 @@ impl<'a> Lower<'a> {
                     .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
                 x = self.as_int(f);
             }
+            if mesh && let Some((layout, _)) = self.mesh_out {
+                // (the value's bits: a float's are what the pulling vertex shader reads back)
+                let flat = self.mesh_thread();
+                let (stride, start) = if primitive {
+                    (layout.primitive_dwords, layout.primitive_base)
+                } else {
+                    (layout.vertex_dwords, 0)
+                };
+                let c = self.cur;
+                let k = self.s.m.i32(stride);
+                let at = self.s.m.bin(c, Bin::Mul, flat, k);
+                let k = self.s.m.i32(start + id as u32 * 4 + u32::from(col));
+                let at = self.s.m.bin(c, Bin::Add, at, k);
+                self.mesh_out_store(at, x);
+                continue;
+            }
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
             let (suffix, x) = match el.comp {
@@ -13167,6 +13353,18 @@ impl<'a> Lower<'a> {
         let mut args = vec![flat];
         for i in indices {
             args.push(self.s.m.select(c, culled, z, i));
+        }
+        if let Some((layout, _)) = self.mesh_out {
+            let (k10, k20) = (self.s.m.i32(10), self.s.m.i32(20));
+            let b = self.s.m.bin(c, Bin::Shl, args[2], k10);
+            let packed = self.s.m.bin(c, Bin::Or, args[1], b);
+            let b = self.s.m.bin(c, Bin::Shl, args[3], k20);
+            let packed = self.s.m.bin(c, Bin::Or, packed, b);
+            let k = self.s.m.i32(layout.index_base);
+            let dword = self.s.m.bin(c, Bin::Add, k, flat);
+            self.mesh_out_store(dword, packed);
+            self.end_guarded(at, &[]);
+            return Ok(());
         }
         let void = self.s.t.void;
         self.s
