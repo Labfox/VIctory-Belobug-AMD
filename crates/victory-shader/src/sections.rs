@@ -517,6 +517,10 @@ mod tests {
         let Some(dir) = std::env::var_os("VICTORY_CONTAINERS") else { return };
         let mut why: std::collections::BTreeMap<String, Vec<String>> = Default::default();
         let mut ok = 0;
+        #[cfg(windows)]
+        let mut validator = crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref());
+        #[cfg(windows)]
+        println!("validator: {}", if validator.is_ok() { "loaded" } else { "none" });
         for e in std::fs::read_dir(&dir).unwrap().flatten() {
             let path = e.path();
             if path.extension().is_none_or(|x| x != "cdxil") {
@@ -533,17 +537,24 @@ mod tests {
                 p.layout = heap_addresses(split_addresses(p.layout, p.stage, &insts, p.wave64), p.stage, &insts, p.wave64, 16);
                 container(&p, &part(FourCC::ISG1), &part(FourCC::OSG1))
             };
-            match crate::emit::translate(&c) {
-                Ok(_) => ok += 1,
-                Err(e) => {
-                    let text = e.to_string();
+            // On Windows the validator, where it loads, checks each one too.
+            #[cfg(windows)]
+            let checked = crate::emit::translate(&c).map_err(|e| e.to_string()).and_then(|s| match &mut validator {
+                Ok(v) => v.validate(&mut s.dxil.clone()).map_err(|e| format!("validator: {}", e.lines().next().unwrap_or(""))),
+                Err(_) => Ok(()),
+            });
+            #[cfg(not(windows))]
+            let checked = crate::emit::translate(&c).map(|_| ()).map_err(|e| e.to_string());
+            match checked {
+                Ok(()) => ok += 1,
+                Err(text) => {
                     // `VICTORY_SHOW=<file name>`: its layout and code around the offset.
                     if std::env::var_os("VICTORY_SHOW").is_some_and(|f| path.file_name() == Some(f.as_os_str())) {
                         let at = text.split("code at 0x").nth(1).and_then(|s| s.split(':').next()).and_then(|h| usize::from_str_radix(h, 16).ok()).unwrap_or(0);
                         let p = &crate::native_programs(crate::dxbc::Container::parse(&c).unwrap().part(FourCC::DXIL).unwrap().data).unwrap()[0];
                         println!("layout {:?}", p.layout);
                         for i in gfx10::decode(&p.code).unwrap() {
-                            if i.offset + 0x40 >= at && i.offset <= at + 0x80 {
+                            if i.offset + std::env::var("VICTORY_SHOW_BEFORE").ok().and_then(|v| v.parse().ok()).unwrap_or(0x40) >= at && i.offset <= at + 0x80 {
                                 println!("    {:04x}{} {}", i.offset, if i.offset == at { ">" } else { " " }, i.text(p.wave64));
                             }
                         }

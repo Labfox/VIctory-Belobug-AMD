@@ -5103,6 +5103,18 @@ impl<'a> Lower<'a> {
     /// exchange theirs, which needs every lane there.
     fn scc_some(&mut self, scc: Value) -> Result<V, Why> {
         let &m = self.x.st.scc_some.get(&scc).ok_or(LANE_MASK)?;
+        // A mask every lane holds alike (compares of scalars and constants:
+        // `v_cmp_ge_f32 vcc, s13, 0` then `s_and_b64 s[18:19], vcc, exec`):
+        // some lane has its bit exactly when this lane has it, since a lane
+        // runs here. No other lane is asked, so any lane layout will do.
+        if self.uniform_bool(m) {
+            let at = match self.def_block.get(&scc).copied() {
+                None => self.s.entry,
+                Some(b) if b == self.cur_ir => self.cur,
+                Some(b) => self.tail[b].ok_or("a lane mask written after its use")?,
+            };
+            return self.boolean(m, at);
+        }
         // (not for a console wave cut into host waves that do not exchange)
         if !self.console_lanes || self.local || self.exchange.is_none() && self.halves.is_some() {
             return Err(LANE_MASK);
@@ -5187,13 +5199,50 @@ impl<'a> Lower<'a> {
         self.exchange.as_ref().is_none_or(|(_, _, all)| all.get(b).copied().unwrap_or(false))
     }
 
+    /// Whether the mask `b` has the same bit in every lane: built of SCC
+    /// values and of compares whose operands are all scalars or constants.
+    fn uniform_bool(&self, b: Bool) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut todo = vec![b];
+        while let Some(b) = todo.pop() {
+            if b == Bool::TRUE || b == Bool::FALSE || !seen.insert(b) {
+                continue;
+            }
+            let Some((atom, lo, hi)) = self.x.st.bools.node(b) else { return false };
+            let alike = match atom {
+                Atom::Uniform(_) => true,
+                Atom::Lane(v) => self.def_block.get(&v).is_some_and(|&blk| {
+                    self.x.p.blocks[blk].insts.iter().find(|i| i.writes.iter().any(|w| w.1 == v)).is_some_and(|i| {
+                        i.name().starts_with("v_cmp_") && !i.reads.iter().any(|r| matches!(r.0, Reg::V(_)))
+                    })
+                }),
+                _ => false,
+            };
+            if !alike {
+                return false;
+            }
+            todo.push(lo);
+            todo.push(hi);
+        }
+        true
+    }
+
     /// This lane's bit of the mask `lo`, `hi` (wave64).
     fn lane_bit(&mut self, at: usize, lo: V, hi: Option<V>) -> V {
-        self.s.flags |= flags::WAVE_OPS;
-        let lane = if self.exchange.is_some() {
-            self.console_lane()
+        let lane = if self.s.mesh.is_some() {
+            // A mesh lane is its console lane: its thread in the group modulo the
+            // wave, as `Atom::Constant` takes it. No wave operation reads it.
+            let flat = self.mesh_thread();
+            let wave = self.wave();
+            let mask = self.s.m.i32(wave - 1);
+            self.s.m.bin(at, Bin::And, flat, mask)
         } else {
-            self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, self.s.t.i32, 111, &[])
+            self.s.flags |= flags::WAVE_OPS;
+            if self.exchange.is_some() {
+                self.console_lane()
+            } else {
+                self.s.op(at, "waveGetLaneIndex", Attr::ReadOnly, self.s.t.i32, 111, &[])
+            }
         };
         let (k31, k32, one, z) = (
             self.s.m.i32(31),
@@ -5212,6 +5261,31 @@ impl<'a> Lower<'a> {
         let t = self.s.m.bin(at, Bin::LShr, word, sh);
         let t = self.s.m.bin(at, Bin::And, t, one);
         self.s.m.cmp(at, pred::NE, t, z)
+    }
+
+    /// This lane's bit of the select mask in the scalar pair at `code`, which the code
+    /// holds as a number (wave64: the register after it holds lanes 32-63).
+    fn mask_number_bit(&mut self, inst: &Inst, code: Option<u8>, at: usize) -> Result<V, Why> {
+        const UNTRACKED: Why = "a select on an untracked mask";
+        // Each host wave taken as a wave of its own has no console lane numbers to
+        // pick the bits by.
+        if self.local {
+            return Err("a constant lane mask in a half-wave");
+        }
+        let code = code.ok_or(UNTRACKED)?;
+        let m = inst.read(Reg::S(code)).ok_or(UNTRACKED)?;
+        let lo = self.i32_of(m).map_err(|_| UNTRACKED)?;
+        let hi = if self.x.native.wave64 {
+            let h = inst.read(Reg::S(code + 1)).ok_or(UNTRACKED)?;
+            Some(self.i32_of(h).map_err(|_| UNTRACKED)?)
+        } else {
+            None
+        };
+        // A mesh lane reads no other lane's bit, so no cross-lane check.
+        if self.s.mesh.is_none() {
+            self.cross_lane(false)?;
+        }
+        Ok(self.lane_bit(at, lo, hi))
     }
 
     /// A lane mask `s_cselect` makes of -1 and 0 (every lane or none): the
@@ -9662,26 +9736,11 @@ impl<'a> Lower<'a> {
                     // this lane's bit of it. Exact where host lanes are
                     // the console's.
                     None if self.mask_data == MaskData::Console => {
-                        // Each host wave taken as a wave of its own has no
-                        // console lane numbers to pick the bits by.
-                        if self.local {
-                            return Err("a constant lane mask in a half-wave");
-                        }
-                        let m = mask.ok_or(UNTRACKED)?;
-                        let lo = self.i32_of(m).map_err(|_| UNTRACKED)?;
-                        // wave64: the register after it holds lanes 32-63.
-                        let high = match v.src.get(2) {
-                            Some(&Operand::Scalar { code, .. }) if self.x.native.wave64 => {
-                                Some(inst.read(Reg::S(code + 1)).ok_or(UNTRACKED)?)
-                            }
+                        let code = match v.src.get(2) {
+                            Some(&Operand::Scalar { code, .. }) => Some(code),
                             _ => None,
                         };
-                        let hi = match high {
-                            Some(h) => Some(self.i32_of(h).map_err(|_| UNTRACKED)?),
-                            None => None,
-                        };
-                        self.cross_lane(false)?;
-                        self.lane_bit(c, lo, hi)
+                        self.mask_number_bit(inst, code, c)?
                     }
                     // Every lane or none, by SCC: `s_cselect_b64 vcc, -1, 0`
                     // (or 0, -1) after a scalar test.
@@ -9694,6 +9753,15 @@ impl<'a> Lower<'a> {
                                 let t = self.s.m.bool(true);
                                 self.s.m.bin(c, Bin::Xor, bit, t)
                             }
+                        }
+                        // A mesh shader's mask held as a number: each lane
+                        // takes its own bit, its console lane (`lane_bit`).
+                        None if self.s.mesh.is_some() => {
+                            let code = match v.src.get(2) {
+                                Some(&Operand::Scalar { code, .. }) => Some(code),
+                                _ => None,
+                            };
+                            self.mask_number_bit(inst, code, c)?
                         }
                         None => return Err(UNTRACKED),
                     },
@@ -13829,6 +13897,17 @@ impl<'a> Lower<'a> {
                     // console does: a lane that skipped alone would bring "some lane" where the
                     // console has the skipped code's SCC. So the branch must be one the wave
                     // takes together; else its region is named for `emit`'s retry to widen it.
+                    // The same of a mask every lane holds alike: "some lane" is this
+                    // lane's own bit, whatever the lane layout ([`Self::uniform_bool`]).
+                    (Some(Val::Missing(_)) | None, true)
+                        if self.read_phis.contains(&phi.value)
+                            && st.scc_some.get(&arg).is_some_and(|&m| self.uniform_bool(m)) =>
+                    {
+                        match self.scc_some(arg) {
+                            Ok(x) => x,
+                            Err(why) => return Err(Stop::Retry(phi.value, why)),
+                        }
+                    }
                     (Some(Val::Missing(_)) | None, true)
                         if self.read_phis.contains(&phi.value)
                             && self.mask_data == MaskData::Console

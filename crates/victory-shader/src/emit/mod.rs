@@ -1966,6 +1966,12 @@ mod tests {
             0x0706_0504,
             0xBF81_0000, // s_endpgm
         ];
+        translate_mesh(&words)
+    }
+
+    /// A mesh program of `words` (with a position export, and no parameters) translated
+    /// as the pipeline descriptions give it.
+    fn translate_mesh(words: &[u32]) -> Result<HostShader, ShaderError> {
         let native = NativeProgram {
             stage: HwStage::Ms,
             wave64: false,
@@ -2030,6 +2036,33 @@ mod tests {
                     .unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
             }
         }
+    }
+
+    /// A select on a constant mask that no compare wrote (`s_mov_b32 s6, 0x55555555`:
+    /// every other lane) in a mesh program. Each lane takes its own bit, its console lane
+    /// (group thread modulo the wave), as a mesh `Atom::Constant` does; the select translates.
+    #[test]
+    fn a_mesh_select_on_a_constant_mask_takes_the_lanes_bit() {
+        let words = [
+            0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
+            0x0001_00C1,
+            0xBE86_03FF, // s_mov_b32 s6, 0x55555555
+            0x5555_5555,
+            0xD501_0002, // v_cndmask_b32_e64 v2, 0, 1, s6 (VOP3 0x101)
+            0x0019_0280,
+            0x7E04_0D02, // v_cvt_f32_u32 v2, v2
+            0x7E06_0280, // v_mov_b32 v3, 0
+            0x7E0C_02F0, // v_mov_b32 v6, 0.5
+            0x7E0E_02F2, // v_mov_b32 v7, 1.0
+            0x7E12_02FF, // v_mov_b32 v9, prim
+            TRIANGLE,
+            0xF800_0941, // exp prim v9, off, off, off done
+            0x0000_0009,
+            0xF800_08CF, // exp pos0 v2, v3, v6, v7 done
+            0x0706_0302,
+            0xBF81_0000, // s_endpgm
+        ];
+        translate_mesh(&words).unwrap_or_else(|e| panic!("{e}"));
     }
 
     /// A triangle mesh program on the host GPU and on WARP (where they have
