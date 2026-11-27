@@ -879,6 +879,15 @@ fn log_memory() {
     {
         let [textures, staging] = pool;
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+        let [held, empty, holes, small, resting, blocks, empties, n_holes, pieces] = crate::pool::census();
+        tracing::info!(
+            "texture blocks: {blocks} blocks, {pieces} textures holding {:.0} MB; free: {:.0} MB in {empties} empty blocks, {:.0} MB in {n_holes} holes of blocks that hold a texture ({:.0} MB of it in holes under 1 MiB), {:.0} MB resting",
+            mb(held),
+            mb(empty),
+            mb(holes),
+            mb(small),
+            mb(resting),
+        );
     }
     let targets = crate::resource::targets_census();
     tracing::info!(

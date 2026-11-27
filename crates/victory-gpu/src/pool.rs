@@ -386,6 +386,40 @@ pub(crate) fn texture_room() -> u64 {
     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
+/// For the memory line, where the texture blocks' bytes are, in bytes:
+/// held by textures; free in empty blocks; free in blocks that hold a
+/// texture (holes), and of that, in holes under 1 MiB (each too small for
+/// most textures: what alignment and small textures leave); resting (given
+/// back, used again after [`REST`]); then counts: blocks, empty blocks, holes
+/// in blocks that hold a texture, and the pieces textures hold.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn census() -> [u64; 9] {
+    let pool = lock(&TEXTURES);
+    let mut out = [0u64; 9];
+    out[0] = HELD.load(Ordering::Relaxed);
+    for block in pool.blocks.iter().flatten() {
+        out[5] += 1;
+        if block.free.whole(BLOCK) {
+            out[1] += BLOCK;
+            out[6] += 1;
+            continue;
+        }
+        for &size in block.free.0.values() {
+            out[2] += size;
+            out[7] += 1;
+            if size < 1 << 20 {
+                out[3] += size;
+            }
+        }
+    }
+    out[4] = pool.resting.iter().map(|(_, piece)| piece.len).sum();
+    out[8] = PIECES.load(Ordering::Relaxed);
+    out
+}
+
+/// Pieces textures hold now.
+static PIECES: AtomicU64 = AtomicU64::new(0);
+
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 pub(crate) fn memory() -> [u64; 2] {
     [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
@@ -475,6 +509,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+            PIECES.fetch_sub(1, Ordering::Relaxed);
             lock(&TEXTURES).give(gone.piece, now());
         }
         left
@@ -710,6 +745,7 @@ pub(crate) unsafe fn texture(
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
+            PIECES.fetch_add(1, Ordering::Relaxed);
             give_back_with(&made, piece);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
