@@ -3,8 +3,10 @@
 //!
 //! The compute form stores each group's vertices, primitives and
 //! per-primitive values into a buffer ([`MeshLayout`]); this shader draws
-//! them: a non-indexed triangle-list draw of `groups * max_primitives * 3`
-//! vertices, vertex `k` being corner `k % 3` of primitive `k / 3`. It reads
+//! them: a non-indexed triangle-list draw of `max_primitives * 3` vertices
+//! and one instance per group (`DrawInstanced(max_primitives * 3, groups, 0,
+//! 0)`), vertex `k` of instance `g` being corner `k % 3` of group `g`'s
+//! primitive `k / 3`. It reads
 //! the primitive's indices, then the corner's vertex, and writes what the
 //! pixel shader reads, register for register (its input signature is this
 //! shader's output signature, as with [`super::rect_list_gs`]):
@@ -21,8 +23,9 @@
 //! compute form stores it so): three corners in one place, no area, no
 //! pixels.
 //!
-//! The buffer is the root SRV [`MESH_OUT_SLOT`] (`t<slot>` in the root-CBV
-//! space), the draw's groups from its first byte.
+//! The buffer is the root UAV [`MESH_OUT_SLOT`] (`u<slot>` in the root-CBV
+//! space, as the compute form writes it: one UAV barrier between them), the
+//! draw's groups from its first byte.
 
 use super::bitcode::{Attr, Bin, Cast, Term, V, pred};
 use super::container::SigElement;
@@ -38,7 +41,7 @@ pub const PULLED_BARYCENTRICS: &str = "VICTORYBARY";
 
 /// A mesh program's compute form: its outputs' layout and the signatures
 /// it had as a mesh program.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeshForm {
     pub layout: MeshLayout,
     pub(crate) outputs: Vec<SigElement>,
@@ -239,7 +242,7 @@ mod tests {
                 (PULLED_BARYCENTRICS, Some(3)),
             ]
         );
-        assert_eq!(vs.root_srvs, [MESH_OUT_SLOT]);
+        assert_eq!(vs.root_uavs, [MESH_OUT_SLOT]);
     }
 
     #[test]
@@ -302,18 +305,19 @@ fn build(form: &MeshForm, ps_inputs: &[SigElement]) -> Result<super::HostShader,
     }
 
     let mut s = Shader::new(false);
-    s.inputs = vec![SigElement {
-        name: "SV_VertexID".into(),
+    let system = |name: &str, kind: u8, row: u32| SigElement {
+        name: name.into(),
         index: 0,
-        kind: 1,
+        kind,
         comp: 5,
         interp: 0,
-        row: Some(0),
+        row: Some(row),
         col: 0,
         cols: 1,
         usage: 1,
         half: false,
-    }];
+    };
+    s.inputs = vec![system("SV_VertexID", 1, 0), system("SV_InstanceID", 2, 1)];
     s.outputs = outputs
         .iter()
         .map(|(e, _)| SigElement {
@@ -331,16 +335,15 @@ fn build(form: &MeshForm, ps_inputs: &[SigElement]) -> Result<super::HostShader,
 
     let args = [k(&mut s, 0), k(&mut s, 0), s.m.i8(0), s.m.undef(i32t)];
     let vertex = s.op(b, "loadInput.i32", Attr::ReadNone, i32t, 4, &args);
+    let args = [k(&mut s, 1), k(&mut s, 0), s.m.i8(0), s.m.undef(i32t)];
+    let group = s.op(b, "loadInput.i32", Attr::ReadNone, i32t, 4, &args);
     let three = k(&mut s, 3);
-    let prim = s.m.bin(b, Bin::UDiv, vertex, three);
+    let local = s.m.bin(b, Bin::UDiv, vertex, three);
     let corner = s.m.bin(b, Bin::URem, vertex, three);
-    let maxp = k(&mut s, l.max_primitives);
-    let group = s.m.bin(b, Bin::UDiv, prim, maxp);
-    let local = s.m.bin(b, Bin::URem, prim, maxp);
     let gd = k(&mut s, l.group_dwords);
     let base = s.m.bin(b, Bin::Mul, group, gd);
 
-    let h = s.root_srv_handle(MESH_OUT_SLOT);
+    let h = s.root_uav_handle(MESH_OUT_SLOT);
     // `n` dwords from dword `at`, as floats.
     let load = |s: &mut Shader, at: V, n: u8| -> Vec<V> {
         let four = s.m.i32(4);
@@ -404,7 +407,7 @@ fn build(form: &MeshForm, ps_inputs: &[SigElement]) -> Result<super::HostShader,
     }
     let _ = f32t;
     s.m.terminate(b, Term::Ret);
-    let root_srvs = s.root_srvs.iter().map(|r| r.0).collect();
+    let root_uavs = s.root_uavs.iter().map(|r| r.0).collect();
     Ok(super::HostShader {
         stage: HwStage::Vs,
         dxil: s.finish(),
@@ -412,8 +415,9 @@ fn build(form: &MeshForm, ps_inputs: &[SigElement]) -> Result<super::HostShader,
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
-        root_srvs,
-        root_uavs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs,
         root_indexed_views: Vec::new(),
+        mesh_form: None,
     })
 }

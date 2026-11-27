@@ -195,6 +195,29 @@ impl Shader {
 
 #[cfg(windows)]
 impl Shader {
+    /// A shader of ours, not the title's, already translated: the pull vertex shader of an
+    /// emulated mesh pipeline.
+    pub(crate) fn synthetic(stage: &'static str, hash: String, host: victory_shader::emit::HostShader) -> Arc<Shader> {
+        let tables = crate::draw::TablePlan::new(&[], &host.root_indexed_views);
+        let t = Translated {
+            host,
+            threads: None,
+            used: Vec::new(),
+            tables,
+            stores: false,
+            stores_by_address: false,
+            picks: Default::default(),
+        };
+        Arc::new(Shader {
+            stage,
+            hash,
+            container: Vec::new(),
+            ambient: None,
+            probe: None,
+            translated: OnceLock::from(Some(t)),
+        })
+    }
+
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};

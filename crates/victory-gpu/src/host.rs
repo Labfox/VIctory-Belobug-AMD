@@ -1107,6 +1107,17 @@ fn create() -> windows::core::Result<Host> {
             // (AMD GCN: no waves of 32, so console wave32 programs that need their wave size
             // run in host waves of 64 of their own.)
             victory_shader::emit::set_host_min_wave(o1.WaveLaneCountMin);
+            // (Without mesh shaders, mesh programs are run as compute and drawn by a pull
+            // vertex shader: `docs/mesh-emulation.md`.)
+            let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+            let mesh = device
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut o7).cast(), size_of_val(&o7) as u32)
+                .is_ok()
+                && o7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+            if std::env::var_os("VICTORY_MESH_EMULATION").is_some_and(|v| v == "1") || !mesh {
+                tracing::info!("no host mesh shaders: mesh programs run as compute, drawn by a pull vertex shader");
+                victory_shader::emit::set_host_mesh_shaders(false);
+            }
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);

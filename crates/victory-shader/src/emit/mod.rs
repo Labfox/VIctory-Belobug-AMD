@@ -120,7 +120,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{
-    MESH_OUT_SLOT, MeshLayout, host_settings, set_host_max_wave, set_host_min_wave, take_mesh_form,
+    MESH_OUT_SLOT, MeshLayout, host_mesh_shaders, host_settings, set_host_mesh_shaders, set_host_max_wave, set_host_min_wave, take_mesh_form,
     with_mesh_as_compute, with_pulled_pixel, set_host_rdna, set_thread_max_wave, set_thread_min_wave,
 };
 pub use pull::{MeshForm, PULLED_BARYCENTRICS, mesh_pull_vs, pull_vs_for_ps};
@@ -368,6 +368,9 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// A mesh program translated as compute ([`with_mesh_as_compute`]): where its outputs go,
+    /// and what [`mesh_pull_vs`] needs to draw them.
+    pub mesh_form: Option<MeshForm>,
 }
 
 impl HostShader {
@@ -413,6 +416,15 @@ pub struct UserData {
 /// a program: with that on for every program, 69 compute programs that
 /// already translated came out changed (`CS_RaytracingResolve`, ...).
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    // A host without mesh shaders: mesh programs as compute, pixel shaders read the
+    // barycentrics the pull vertex shader writes (`docs/mesh-emulation.md`).
+    if !lower::host_mesh_shaders() {
+        return with_mesh_as_compute(|| with_pulled_pixel(|| translate_retried(container)));
+    }
+    translate_retried(container)
+}
+
+fn translate_retried(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
@@ -845,6 +857,7 @@ fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        mesh_form: l.mesh_layout.and_then(|_| lower::take_mesh_form()),
     };
     Ok((shader, wave_size))
 }
@@ -1715,6 +1728,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            mesh_form: None,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1727,6 +1741,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                mesh_form: None,
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2336,6 +2351,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            mesh_form: None,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -2471,6 +2487,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                mesh_form: None,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let views: Vec<super::host::View> = if raw {
@@ -2618,6 +2635,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                mesh_form: None,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3034,6 +3052,7 @@ mod barycentric_tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            mesh_form: None,
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

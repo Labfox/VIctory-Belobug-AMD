@@ -369,6 +369,12 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    // A mesh program's compute form.
+    let form = s.mesh_form.as_ref().map(|f| f.to_words()).unwrap_or_default();
+    word(&mut out, form.len() as u32);
+    for w in form {
+        word(&mut out, w);
+    }
     out
 }
 
@@ -439,6 +445,15 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let n = r.word()? as usize;
+    let mut form = Vec::with_capacity(n.min(1 << 16));
+    for _ in 0..n {
+        form.push(r.word()?);
+    }
+    let mesh_form = match n {
+        0 => None,
+        _ => Some(victory_shader::emit::MeshForm::from_words(&form)?),
+    };
     r.0.is_empty().then_some((
         HostShader {
         stage,
@@ -450,6 +465,7 @@ fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        mesh_form,
         },
         made_by,
     ))
@@ -486,6 +502,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            mesh_form: None,
         }
     }
 

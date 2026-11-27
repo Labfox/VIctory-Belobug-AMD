@@ -398,6 +398,58 @@ pub(crate) struct HostPipeline {
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+    /// A mesh pipeline on a host without mesh shaders (`docs/mesh-emulation.md`): this
+    /// pipeline is the pull vertex shader and the title's pixel shader; the mesh program runs
+    /// first as this compute pipeline.
+    pub(crate) emulated: Option<Box<Emulated>>,
+}
+
+/// The compute half of an emulated mesh pipeline.
+pub(crate) struct Emulated {
+    pub(crate) compute: HostPipeline,
+    pub(crate) layout: victory_shader::emit::MeshLayout,
+}
+
+thread_local! {
+    /// While the halves of an emulated mesh pipeline are made: the mesh program is made as
+    /// a compute pipeline, the pull draw with triangles.
+    static EMULATING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn emulating<R>(f: impl FnOnce() -> R) -> R {
+    let was = EMULATING.replace(true);
+    let r = f();
+    EMULATING.set(was);
+    r
+}
+
+/// A mesh pipeline on a host without mesh shaders: the mesh program's compute form, and the
+/// pull vertex shader with the title's pixel shader.
+fn emulated_mesh(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+    let ms = shaders.iter().find(|s| s.stage == "mesh")?;
+    let ps = shaders.iter().find(|s| s.stage == "pixel");
+    let Some(form) = ms.translated()?.host.mesh_form.clone() else {
+        return refuse("a mesh program without its compute form", shaders);
+    };
+    let compute = emulating(|| HostPipeline::new(std::slice::from_ref(ms), None))?;
+    let ps_dxil = ps.and_then(|p| p.translated()).map(|t| &t.host.dxil[..]);
+    let vs = match victory_shader::emit::mesh_pull_vs(&form, ps_dxil) {
+        Ok(vs) => vs,
+        Err(e) => {
+            tracing::warn!(error = %e, ?shaders, "no pull vertex shader");
+            return None;
+        }
+    };
+    let vs = Shader::synthetic("vertex", format!("pull-{}", ms.hash), vs);
+    let mut stages = vec![vs];
+    stages.extend(ps.cloned());
+    let mut p = emulating(|| HostPipeline::new(&stages, g))?;
+    p.mesh = true;
+    p.emulated = Some(Box::new(Emulated {
+        compute,
+        layout: form.layout,
+    }));
+    Some(p)
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -420,7 +472,7 @@ impl HostPipeline {
         super::library::label(format!("{shaders:?}"));
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
-            [cs] if cs.stage == "compute" => Some(cs),
+            [cs] if cs.stage == "compute" || (cs.stage == "mesh" && EMULATING.get()) => Some(cs),
             _ => None,
         };
         if compute.is_none()
@@ -446,6 +498,9 @@ impl HostPipeline {
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
             stages
         };
+        if compute.is_none() && mesh.is_some() && !victory_shader::emit::host_mesh_shaders() {
+            return emulated_mesh(shaders, g);
+        }
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
@@ -529,7 +584,10 @@ impl HostPipeline {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_MEMORY
                     };
-                    if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
+                    // (An emulated mesh draw's outputs: bounded always, since an indirect
+                    // one's groups are not known when its buffer is chosen.)
+                    let mesh_out = uav && slot == victory_shader::emit::MESH_OUT_SLOT;
+                    if mesh_out || (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
                         // A one-view table: the view's size bounds the
                         // reads (and a root UAV's writes), which a root
                         // descriptor leaves unbounded.
@@ -646,6 +704,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                emulated: None,
             });
         }
         let Some(g) = g else {
@@ -699,6 +758,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                emulated: None,
             });
         }
 
@@ -738,6 +798,7 @@ impl HostPipeline {
             // The console's rectangle and quad types draw as triangles on
             // the host (see `draw`).
             PrimitiveTopologyType: match g.topology.0 {
+                _ if EMULATING.get() => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 RECTANGLES | QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 _ => g.topology,
             },
@@ -814,6 +875,7 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            emulated: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

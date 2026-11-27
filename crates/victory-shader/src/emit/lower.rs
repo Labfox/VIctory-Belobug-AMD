@@ -1642,8 +1642,28 @@ fn own_bits_on() -> bool {
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 5] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna(), host_min_wave()]
+pub fn host_settings() -> [u32; 6] {
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+        host_min_wave(),
+        u32::from(host_mesh_shaders()),
+    ]
+}
+
+static HOST_NO_MESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host has mesh shaders; without them, [`super::translate`]
+/// gives mesh programs their compute form and pixel shaders their pulled one.
+pub fn set_host_mesh_shaders(on: bool) {
+    HOST_NO_MESH.store(!on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host has mesh shaders (true until told otherwise).
+pub fn host_mesh_shaders() -> bool {
+    !HOST_NO_MESH.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
