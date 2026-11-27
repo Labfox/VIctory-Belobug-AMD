@@ -850,6 +850,22 @@ pub(crate) struct Probe {
     /// A section made with `SEC_RESERVE` (as `xmem` makes the page pool)
     /// was refused.
     pub(crate) reserved_section_refused: bool,
+    /// A heap opened from the address of a view of ours of a committed
+    /// section shows the title's view of the same pages, both ways, as
+    /// renderer port #1 needs. Under Wine on RADV only with a libdrm that
+    /// lets the card take pages of a file (`USERPTR` without `ANONONLY`).
+    pub(crate) own_view_shared: bool,
+}
+
+/// Whether a heap opened on a view of ours of a committed section shows the
+/// title's view of the same pages ([`Probe::own_view_shared`]), tried once
+/// on memory of its own (2 MB, a few milliseconds).
+pub(crate) fn own_view_shared(device: &ID3D12Device) -> bool {
+    let mut p = Probe::default();
+    let Ok(mut rig) = Rig::new(device) else { return false };
+    // SAFETY: memory of the probe's own, made and released there.
+    unsafe { section(&mut p, &mut rig) };
+    p.own_view_shared
 }
 
 /// Tries the openings on memory of the probe's own, made the way `xmem`
@@ -1024,6 +1040,7 @@ unsafe fn section(p: &mut Probe, rig: &mut Rig) {
                         memory.cast::<[u32; 3]>().write([40, 2, 0]);
                         let shaded = rig.shade(buffer.GetGPUVirtualAddress());
                         let shader = shaded.is_ok() && memory.cast::<[u32; 3]>().read()[2] == 42;
+                        p.own_view_shared = reads && again && writes && shader;
                         p.lines.push(format!(
                             "  the GPU reads what the CPU wrote through the title's view: {reads}, and again after a second write: {again}; the title's view shows the GPU's copy {writes} and a shader's write {shader} ({})",
                             hr(&shaded)
@@ -1575,6 +1592,64 @@ pub(crate) mod tests {
         assert!(probe.section_reads && probe.section_writes, "a committed section in place");
         assert!(probe.section_outlives_views, "the section's heap does not depend on views");
         assert!(probe.reserved_section_refused, "a reserved section is refused");
+    }
+
+    /// The probe on the PC's card (`--ignored`): what its driver makes of
+    /// the openings, without a run of the title. Prints only.
+    #[test]
+    #[ignore]
+    fn card_probe() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("a card");
+        let probe = probe(&device.expect("a device"), &|| None, 64);
+        for line in &probe.lines {
+            eprintln!("in place probe: {line}");
+        }
+    }
+
+    /// As renderer port #1 opens the title's graphics memory, on the card
+    /// (`--ignored`): a committed section of `VICTORY_BIG_MB` (194), a view
+    /// of the title's and one of ours, the heap opened on ours, the card
+    /// reading and writing near both ends.
+    #[test]
+    #[ignore]
+    fn card_big_view() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        let mb: usize = std::env::var("VICTORY_BIG_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(194);
+        let size = mb << 20;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("a card");
+        let device = device.expect("a device");
+        let mut rig = Rig::new(&device).expect("a rig");
+        // SAFETY: a section and views of our own.
+        unsafe {
+            let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            let whole: u64 = std::env::var("VICTORY_BIG_SECTION_MB").ok().and_then(|v| v.parse::<u64>().ok()).map_or(size as u64, |m| m << 20);
+            let handle = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_COMMIT, (whole >> 32) as u32, whole as u32, std::ptr::null());
+            assert!(!handle.is_null());
+            let title = mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, 0, size).Value.cast::<u8>();
+            let ours = mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, 0, size).Value as usize;
+            assert!(!title.is_null() && ours != 0);
+            // Touch only a little of it, as a fresh heap is.
+            fill(title, K64, 5);
+            let heap = open(&device, From::Part(ours, size));
+            eprintln!("big view: {mb} MB opened: {}", hr(&heap));
+            let heap = heap.expect("opened");
+            let buffer = place(&device, &heap, 0, size as u64).expect("placed");
+            let start = rig.fetch(&buffer, 0, K64).map(|got| same(title, &got));
+            eprintln!("big view: the card reads the first page {start:?}");
+            fill(title.add(size - K64), K64, 7);
+            let end = rig.fetch(&buffer, (size - K64) as u64, K64).map(|got| same(title.add(size - K64), &got));
+            eprintln!("big view: the card reads the last page {end:?}");
+            let new: Vec<u8> = (0..K64).map(|i| (i as u8) ^ 0x5a).collect();
+            let mid = rig.store(&buffer, (size / 2) as u64, &new).map(|()| same(title.add(size / 2), &new));
+            eprintln!("big view: the title sees the card's write in the middle {mid:?}");
+            let reason = device.GetDeviceRemovedReason();
+            eprintln!("big view: device removed reason {reason:?}");
+        }
     }
 
     /// Stage 1's own call on the software adapter: a title buffer that

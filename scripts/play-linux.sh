@@ -9,6 +9,10 @@
 #                in-place probe shows reads and writes on RADV under vkd3d-proton), and windows of
 #                title memory on a 256 KiB grid with tails (on the Vega: 1.3 GB of title memory
 #                under them at the first world frames instead of 2.3, and the load got further)
+# --shared-views  the card uses the title's views of memory in place (renderer port #1), through
+#                a copy of libdrm_amdgpu whose USERPTR also takes pages of a file (without
+#                ANONONLY; Wine's sections are files): ~/.local/share/victory/libdrm-shared, made
+#                by scripts/libdrm-shared.sh. Checked at the start; off again if it does not hold.
 # --build B      target/x86_64-pc-windows-msvc/B (diag, the default, or release); scripts/build-linux.sh makes it
 # Anything after `--` is passed as KEY=VALUE settings: -- VICTORY_PANEL=1
 #
@@ -22,13 +26,14 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 
-exe="" safe=0 rt=0 low=0 build=diag more=()
+exe="" safe=0 rt=0 low=0 shared=0 build=diag more=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --exe) exe="$2"; shift 2 ;;
         --safe) safe=1; shift ;;
         --ray-tracing) rt=1; shift ;;
         --low-memory) low=1; shift ;;
+        --shared-views) shared=1; shift ;;
         --build) build="$2"; shift 2 ;;
         --) shift; more=("$@"); break ;;
         -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
@@ -69,6 +74,11 @@ if [[ $low == 1 ]]; then
     console=(--console series-s)
     export VICTORY_RESIDENCY=1 VICTORY_CARD_BUFFERS_MIN_KB=4096 VICTORY_CARD_BUFFERS_MB=256 VICTORY_D3D12_BACKGROUND=0
     export VICTORY_INPLACE=1 VICTORY_WINDOW_KB=256 VICTORY_WINDOW_TAILS=1 VICTORY_ASK_HOT=1
+fi
+if [[ $shared == 1 ]]; then
+    lib="$HOME/.local/share/victory/libdrm-shared"
+    [[ -e "$lib/libdrm_amdgpu.so.1" ]] || { echo "no $lib/libdrm_amdgpu.so.1: run scripts/libdrm-shared.sh" >&2; exit 1; }
+    export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" VICTORY_PORT_CONSTANTS=1
 fi
 for kv in "${more[@]}"; do export "${kv?}"; done
 

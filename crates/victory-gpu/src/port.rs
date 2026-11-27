@@ -83,11 +83,17 @@ pub(crate) fn on() -> bool {
         // title writes there and the title sees none of the card's writes
         // (`VICTORY_INPLACE_PROBE=1`, "a view of our own of a committed
         // section"). In place the card would read stale constants.
+        // With a libdrm that lets the card take pages of a file (scripts/
+        // play-linux.sh --shared-views) it does: tried once here.
         if asked && crate::host::under_wine() {
-            tracing::warn!(
-                "renderer port 1 (VICTORY_PORT_CONSTANTS=1) left off under Wine: a heap opened on a view of ours does not see the title's view there"
-            );
-            return false;
+            let shared = crate::host::host().is_some_and(|h| crate::inplace::own_view_shared(&h.device));
+            if !shared {
+                tracing::warn!(
+                    "renderer port 1 (VICTORY_PORT_CONSTANTS=1) left off under Wine: a heap opened on a view of ours does not see the title's view there (libdrm's USERPTR takes anonymous memory only)"
+                );
+                return false;
+            }
+            tracing::info!("renderer port 1 under Wine: a heap opened on a view of ours shows the title's view (tried)");
         }
         asked
     })
@@ -120,7 +126,16 @@ static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
 /// memory.
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
-    on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0)
+    on() && at.checked_add(len).is_some_and(|end| (end <= LOW || everywhere()) && len > 0)
+}
+
+/// `VICTORY_PORT_ALL=1` (experimental): all view memory, not only the
+/// 32-bit graphics memory: the page pool's windows too, which the title
+/// maps pages into and out of (each remap lets go what is in place there).
+/// On an integrated GPU their copies were 1.8 GB of the PC's 16 (run 39).
+fn everywhere() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_ALL").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Title memory `[start, start + len)` in place, if [`wanted`] and the

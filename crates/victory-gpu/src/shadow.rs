@@ -3057,6 +3057,37 @@ pub(crate) fn let_go_idle() {
         // ask the window that holds it): each copy is looked at once, held
         // by nothing but its keys, and goes with all of them.
         let keys_of = keys_by_copy(&map);
+        // What keeps the copies, each copy once, every 30 s in the log:
+        // held beside their keys (a slot of a view heap), named by a list,
+        // used lately, or free to go.
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let now_ms = crate::host::coarse_ms();
+        if now_ms.saturating_sub(LAST.load(Ordering::Relaxed)) >= 30_000 {
+            LAST.store(now_ms, Ordering::Relaxed);
+            let mut held = [(0u64, 0u64); 4];
+            for (key, s) in map.iter() {
+                let keys = &keys_of[&(Arc::as_ptr(s) as usize)];
+                if keys[0] != *key {
+                    continue;
+                }
+                let which = if Arc::strong_count(s) != keys.len() {
+                    0
+                } else if crate::host::references(&s.buffer) != 1 {
+                    1
+                } else if !crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES) {
+                    2
+                } else {
+                    3
+                };
+                held[which].0 += 1;
+                held[which].1 += s.len;
+            }
+            let mb = |i: usize| held[i].1 >> 20;
+            tracing::info!(
+                "host copies of windows of title memory: held by slots {} ({} MB), by lists {} ({} MB), used in the last {idle_ms} ms {} ({} MB), free to go {} ({} MB)",
+                held[0].0, mb(0), held[1].0, mb(1), held[2].0, mb(2), held[3].0, mb(3)
+            );
+        }
         let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
             .iter()
             .filter(|(key, s)| keys_of[&(Arc::as_ptr(s) as usize)][0] == **key)

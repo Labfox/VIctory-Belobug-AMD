@@ -1763,6 +1763,16 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+/// The floor of [`room`] while a PC of 32 GB or less is short of memory
+/// (`VICTORY_TEXTURE_FLOOR_PRESSED_MB`, 1024).
+#[cfg(windows)]
+fn pressed_floor_bytes() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_FLOOR_PRESSED_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) << 20
+    })
+}
+
 /// Whether more host copies of textures the title fills may be made for
 /// shaders that pick textures by index (`draw.rs` `heap_textures`): always
 /// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
@@ -1785,7 +1795,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     if let Some(limit) = limit {
         return filled < limit;
     }
-    let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
+    let mut floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
+    if crate::residency::pressured() && crate::residency::limited_host_ram() {
+        floor = floor.min(pressed_floor_bytes());
+    }
     if filled < floor {
         return true;
     }
@@ -1795,6 +1808,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     // title's own memory or anything else running. On the Vega 7 with the
     // card allowed 12 GiB (`ttm.pages_limit`) the copies went on until the
     // kernel's out-of-memory killer took the PC's other programs.
+    //
+    // On a PC of 32 GB or less, the floor itself is lower while short of
+    // memory (`VICTORY_TEXTURE_FLOOR_PRESSED_MB`, 1024): run 39 on the Vega
+    // 7 (16 GB) held its 1.7 GB floor of these copies and swapped.
     if crate::residency::pressured() {
         return false;
     }
@@ -2154,6 +2171,18 @@ pub(crate) fn let_go_idle() {
             crate::host::vram_keep(budget, used)
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
+    };
+    // A PC of 32 GB or less short of memory (`VICTORY_RESIDENCY=1`): the
+    // card's budget says nothing of it (on an integrated GPU it is the PC's
+    // memory, and run 39 swapped at 74 % of it with every texture kept for
+    // ten minutes): those idle as long as the PC's memory allows go, down to
+    // the pressed floor.
+    let (idle_ms, most) = if crate::residency::pressured() && crate::residency::limited_host_ram() {
+        let over = KINDS[1].load(Relaxed).saturating_sub(pressed_floor_bytes());
+        let ram_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        (idle_ms.min(ram_ms), if over == 0 { most } else { over.min(most) })
+    } else {
+        (idle_ms, most)
     };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
