@@ -775,12 +775,27 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
         }
+        // A pixel shader in its pulled form (a host without barycentrics)
+        // behind the title's own vertex shader: a geometry stage gives each
+        // triangle the barycentrics it reads (`barycentric_gs`).
+        let mut bary_gs = None;
+        if rect_gs.is_none()
+            && g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+            && let Some(ps) = stages.get(1).and_then(|(s, _)| s.translated())
+            && let Some(vs) = stages[0].0.translated()
+            && victory_shader::emit::needs_barycentric_gs(&vs.host.dxil, &ps.host.dxil).unwrap_or(false)
+        {
+            match victory_shader::emit::barycentric_gs(&vs.host.dxil, &ps.host.dxil) {
+                Ok(gs) => bary_gs = Some(gs),
+                Err(e) => tracing::warn!(error = %e, ?shaders, "no barycentric geometry stage"),
+            }
+        }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
             PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            GS: rect_gs.as_ref().or(bary_gs.as_ref()).map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
@@ -836,7 +851,7 @@ impl HostPipeline {
                 || unsafe { host.device.CreateGraphicsPipelineState(desc) },
             )
         };
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        let mut made = make(&desc, &name(rect_gs.as_ref().or(bary_gs.as_ref())));
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");

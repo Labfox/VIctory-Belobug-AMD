@@ -241,6 +241,139 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
     Ok(s.finish())
 }
 
+/// Whether a pipeline of the translated vertex shader `vs` and pixel shader
+/// `ps` needs [`barycentric_gs`]: the pixel shader reads
+/// [`super::PULLED_BARYCENTRICS`] (its pulled form, on a host without
+/// barycentrics) and the vertex shader does not write them (it is the
+/// title's own, not the pull vertex shader of an emulated mesh draw).
+pub fn needs_barycentric_gs(vs: &[u8], ps: &[u8]) -> Result<bool, ShaderError> {
+    let bary = |e: &SigElement| e.kind == 0 && e.name.eq_ignore_ascii_case(super::PULLED_BARYCENTRICS);
+    let ins = signature_of(ps, FourCC::ISG1)?;
+    let outs = signature_of(vs, FourCC::OSG1)?;
+    Ok(ins.iter().any(bary) && !outs.iter().any(bary))
+}
+
+fn signature_of(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, ShaderError> {
+    let c = Container::parse(dxil)?;
+    match c.part(fourcc) {
+        Some(part) => super::signature(part.data),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// The geometry shader (a DXIL container) between the title's vertex shader
+/// `vs` and a pixel shader `ps` that reads [`super::PULLED_BARYCENTRICS`]
+/// ([`needs_barycentric_gs`]): the host has no barycentrics (RADV before
+/// RDNA2), so the pixel shader's pulled form reads them as inputs, and here
+/// each triangle gets them: `(1,0,0)`, `(0,1,0)`, `(0,0,1)` at its three
+/// vertices, in the pixel shader's own rows and interpolation (perspective
+/// and not), which interpolate into the host's weights as the pull vertex
+/// shader's do. Everything else the vertex shader writes passes through,
+/// register for register; an output in a row the barycentrics take that the
+/// pixel shader does not read is left out. A primitive id the pixel shader
+/// declares is the triangle's (the host leaves it to the geometry stage).
+///
+/// Without it such a pipeline was refused ("no corresponding output
+/// signature element for VICTORYBARY0"): heads, faces and other draws of
+/// the title's opening scenes went missing on the Vega 7.
+pub fn barycentric_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
+    build_barycentric(signature_of(vs, FourCC::OSG1)?, &signature_of(ps, FourCC::ISG1)?)
+}
+
+fn build_barycentric(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u8>, ShaderError> {
+    let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
+    if outputs.iter().any(|e| e.row.is_none()) {
+        return Err(unsupported("a barycentric geometry stage after an output without a register"));
+    }
+    for e in &mut outputs {
+        // As `build` (rectangles): the modes a vertex shader declares.
+        e.interp = match (e.kind, e.comp) {
+            (3, _) => 4,
+            (0 | 6 | 7, 9) => 2,
+            (0, _) => 1,
+            _ => 0,
+        };
+        e.usage = (1 << e.cols) - 1;
+    }
+    let is_bary = |e: &SigElement| e.kind == 0 && e.name.eq_ignore_ascii_case(super::PULLED_BARYCENTRICS);
+    let bary: Vec<SigElement> = ps_inputs.iter().filter(|e| e.row.is_some() && is_bary(e)).cloned().collect();
+    if bary.is_empty() {
+        return Err(unsupported("a barycentric geometry stage for a pixel shader without pulled barycentrics"));
+    }
+    let overlap = |a: &SigElement, b: &SigElement| a.row == b.row && a.col < b.col + b.cols && b.col < a.col + a.cols;
+    // The vertex shader's outputs that go on: all but those in a row the
+    // barycentrics take (refused if the pixel shader reads one, or it is the
+    // position).
+    let mut pass: Vec<usize> = Vec::new();
+    for (i, o) in outputs.iter().enumerate() {
+        if bary.iter().any(|b| b.row == o.row) {
+            let read = ps_inputs.iter().any(|e| !is_bary(e) && overlap(e, o));
+            if o.kind == 3 || read {
+                return Err(unsupported("a vertex shader output in the row of the pulled barycentrics"));
+            }
+            continue;
+        }
+        pass.push(i);
+    }
+    let mut outs: Vec<SigElement> = pass.iter().map(|&i| outputs[i].clone()).collect();
+    let bary_at = outs.len();
+    outs.extend(bary.iter().map(|b| SigElement { usage: (1 << b.cols) - 1, ..b.clone() }));
+    let wanted = ps_inputs
+        .iter()
+        .find(|e| e.kind == 10 && e.row.is_some())
+        .filter(|_| !outputs.iter().any(|o| o.kind == 10))
+        .cloned();
+    let primitive = match wanted {
+        Some(e) => {
+            if outs.iter().any(|o| o.row == e.row && (o.interp != 1 || overlap(o, &e))) {
+                return Err(unsupported("a barycentric geometry stage whose primitive id shares a register"));
+            }
+            outs.push(SigElement { interp: 1, usage: (1 << e.cols) - 1, ..e });
+            Some(outs.len() - 1)
+        }
+        None => None,
+    };
+    let scalars: u32 = outs.iter().map(|e| u32::from(e.cols)).sum();
+    if scalars * 3 > MAX_SCALARS {
+        return Err(unsupported("a barycentric geometry stage with more output components than it emits"));
+    }
+
+    let mut s = Shader::new(false);
+    s.geometry = Some(Geometry { max_vertices: 3 });
+    s.inputs = outputs;
+    s.outputs = outs;
+    let b = s.entry;
+    let (one, zero) = (s.m.f32(1f32.to_bits()), s.m.f32(0));
+    let number = primitive.map(|id| (id, s.op(b, "primitiveID.i32", Attr::ReadNone, s.t.i32, 108, &[])));
+    let stream = s.m.i8(0);
+    for vertex in 0..3u32 {
+        for (out, &input) in pass.iter().enumerate() {
+            let float = s.outputs[out].comp == 9;
+            for col in 0..s.inputs[input].cols {
+                let v = load(&mut s, input, col, vertex);
+                let name = if float { "storeOutput.f32" } else { "storeOutput.i32" };
+                let args = [s.m.i32(out as u32), s.m.i32(0), s.m.i8(col), v];
+                s.op(b, name, Attr::NoUnwind, s.t.void, 5, &args);
+            }
+        }
+        for k in 0..bary.len() {
+            let id = bary_at + k;
+            for col in 0..s.outputs[id].cols {
+                let x = if u32::from(col) == vertex { one } else { zero };
+                let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), x];
+                s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+            }
+        }
+        if let Some((id, n)) = number {
+            let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(0), n];
+            s.op(b, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &args);
+        }
+        s.op(b, "emitStream", Attr::NoUnwind, s.t.void, 97, &[stream]);
+    }
+    s.m.terminate(b, Term::Ret);
+    Ok(s.finish())
+}
+
 /// Column `col` of input `id` at vertex `vertex` of the triangle.
 fn load(s: &mut Shader, id: usize, col: u8, vertex: u32) -> V {
     let (name, ty) = if s.inputs[id].comp == 9 {
@@ -305,6 +438,47 @@ mod tests {
             element("TEXCOORD", 0, 0, 9, 1, 4),
             element("TEXCOORD", 1, 0, 5, 2, 2),
         ]
+    }
+
+    /// The barycentric stage passes the vertex shader's outputs through and
+    /// adds the pixel shader's pulled barycentrics in its rows; an output in
+    /// their row that the pixel shader does not read is left out.
+    #[test]
+    fn the_barycentric_stage_adds_the_pulled_barycentrics() {
+        let mut vs = outputs();
+        vs.push(element("TEXCOORD", 2, 0, 9, 3, 4));
+        let mut bary = element(super::super::PULLED_BARYCENTRICS, 0, 0, 9, 3, 3);
+        bary.interp = 2;
+        let mut flat = element(super::super::PULLED_BARYCENTRICS, 1, 0, 9, 4, 3);
+        flat.interp = 4;
+        let ps = [element("SV_Position", 0, 3, 9, 0, 4), element("TEXCOORD", 0, 0, 9, 1, 4), bary, flat];
+        let gs = build_barycentric(vs, &ps).unwrap();
+        let c = Container::parse(&gs).unwrap();
+        assert_eq!(c.part(FourCC::DXIL).unwrap().data[..4], [0x66, 0, 2, 0]);
+        let outs = super::super::signature(c.part(FourCC::OSG1).unwrap().data).unwrap();
+        let rows: Vec<_> = outs.iter().map(|e| (e.name.as_str(), e.index, e.row)).collect();
+        assert_eq!(
+            rows,
+            [
+                ("SV_Position", 0, Some(0)),
+                ("TEXCOORD", 0, Some(1)),
+                ("TEXCOORD", 1, Some(2)),
+                (super::super::PULLED_BARYCENTRICS, 0, Some(3)),
+                (super::super::PULLED_BARYCENTRICS, 1, Some(4)),
+            ]
+        );
+        let ins = super::super::signature(c.part(FourCC::ISG1).unwrap().data).unwrap();
+        assert_eq!(ins.len(), 4);
+    }
+
+    /// A pixel shader that reads a vertex output in the barycentrics' row is refused.
+    #[test]
+    fn a_read_output_in_the_barycentric_row_is_refused() {
+        let mut vs = outputs();
+        vs.push(element("TEXCOORD", 2, 0, 9, 3, 4));
+        let bary = element(super::super::PULLED_BARYCENTRICS, 0, 0, 9, 3, 3);
+        let ps = [element("TEXCOORD", 2, 0, 9, 3, 1), bary];
+        assert!(build_barycentric(vs, &ps).is_err());
     }
 
     /// The stage is a geometry shader of triangles in and six strip
