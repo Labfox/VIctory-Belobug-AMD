@@ -674,6 +674,8 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
     all.retain(|s| s.place.is_none() && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
+    // (A window under several keys: once.)
+    all.dedup_by_key(|s| s.id);
     let next = NEXT.load(Ordering::Relaxed);
     let turn = all.partition_point(|s| s.id < next);
     let mut done = 0;
@@ -2901,8 +2903,10 @@ static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub(crate) fn windows() -> [u64; 3] {
     let asked: u64 = {
         let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let mut seen = std::collections::HashSet::new();
         loose
             .values()
+            .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
             .map(|s| {
                 let low = s.asked[0].load(Ordering::Relaxed);
                 let high = s.asked[1].load(Ordering::Relaxed);
@@ -2925,7 +2929,13 @@ pub(crate) fn windows() -> [u64; 3] {
 pub(crate) fn window_use() -> [u64; 8] {
     let mut out = [0u64; 8];
     let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let keys_of = keys_by_copy(&loose);
+    let mut seen = std::collections::HashSet::new();
     for s in loose.values() {
+        let keys = keys_of[&(Arc::as_ptr(s) as usize)].len();
+        if !seen.insert(Arc::as_ptr(s) as usize) {
+            continue;
+        }
         let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
         let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
         out[0] += (pages * PAGE as u64).min(s.len);
@@ -2933,7 +2943,7 @@ pub(crate) fn window_use() -> [u64; 8] {
             out[1] += 1;
             out[2] += s.len;
         }
-        if Arc::strong_count(s) > 1 {
+        if Arc::strong_count(s) > keys {
             out[3] += 1;
             out[4] += s.len;
         }
@@ -3003,6 +3013,17 @@ static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
+/// The keys of each window copy in [`LOOSE`], by the copy's address, in
+/// key order (a copy stands under its own key and those of the asks it was
+/// given to, [`loose`]).
+fn keys_by_copy(map: &BTreeMap<(u64, u64), Arc<Shadow>>) -> std::collections::HashMap<usize, Vec<(u64, u64)>> {
+    let mut keys: std::collections::HashMap<usize, Vec<(u64, u64)>> = std::collections::HashMap::new();
+    for (&key, shadow) in map {
+        keys.entry(Arc::as_ptr(shadow) as usize).or_default().push(key);
+    }
+    keys
+}
+
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     let budget = window_budget();
@@ -3032,10 +3053,15 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
+        // A window may stand under several keys ([`loose`] gives a slot's
+        // ask the window that holds it): each copy is looked at once, held
+        // by nothing but its keys, and goes with all of them.
+        let keys_of = keys_by_copy(&map);
         let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
             .iter()
+            .filter(|(key, s)| keys_of[&(Arc::as_ptr(s) as usize)][0] == **key)
             .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
+                Arc::strong_count(s) == keys_of[&(Arc::as_ptr(s) as usize)].len()
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
             })
@@ -3053,7 +3079,19 @@ pub(crate) fn let_go_idle() {
                 .collect();
             window_victims(&entries, keep)
         };
-        victims.into_iter().filter_map(|i| map.remove(&eligible[i].1)).collect()
+        victims
+            .into_iter()
+            .filter_map(|i| {
+                let mut one = None;
+                for key in &keys_of[&eligible[i].2] {
+                    if let Some(shadow) = map.remove(key) {
+                        // (The other keys' handles are dropped here.)
+                        one.get_or_insert(shadow);
+                    }
+                }
+                one
+            })
+            .collect()
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -5146,6 +5184,13 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             .map(|(key, _)| *key)
             .collect();
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+        // Its other keys (asks given the window, [`loose`]), wherever they lie.
+        gone.sort_by_key(|s| Arc::as_ptr(s) as usize);
+        gone.dedup_by_key(|s| Arc::as_ptr(s) as usize);
+        if !gone.is_empty() {
+            let went: std::collections::HashSet<usize> = gone.iter().map(|s| Arc::as_ptr(s) as usize).collect();
+            map.retain(|_, s| !went.contains(&(Arc::as_ptr(s) as usize)));
+        }
     }
     {
         // As `lookup` finds a buffer: among the 256 that start below.
@@ -5529,7 +5574,18 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
-/// Copies of title memory outside buffers, by (start, length).
+/// Whether a descriptor slot's ask takes a window that holds it rather than
+/// making its own ([`loose`]): on unless `VICTORY_WINDOW_SHARE=0`.
+fn window_share() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_SHARE").is_none_or(|v| v != "0"))
+}
+
+/// Since the start: asks given a window that holds them ([`loose`]).
+pub(crate) static WINDOWS_SHARED: AtomicU64 = AtomicU64::new(0);
+
+/// Copies of title memory outside buffers, by (start, length). A copy may
+/// stand under several keys: its own, and those of the asks it serves.
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
@@ -5576,6 +5632,26 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if let Some(shadow) = map.get(&(start, len)) {
         note(shadow);
         return Some(shadow.clone());
+    }
+    // A descriptor slot's ask (a length, any = false) on a grid finer than
+    // 4 MiB whose own window is not there, while a window that holds the
+    // ask is: that window serves it, and stands under the ask's key too, so
+    // the same ask finds the same copy for as long as it lives (what the
+    // pass that brings a slot's copy up to date needs, [`find`]). Before,
+    // every such ask made a window of its own: on the Vega at the first
+    // world frames 2,544 MB of windows lay over 1,334 MB of title memory,
+    // the same bytes copied up to twice. An ask without a length reads to
+    // its window's end, so it keeps its own. `VICTORY_WINDOW_SHARE=0`: off.
+    if fine() && !any && !unsized_ask && window_share() {
+        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+        if let Some(holding) = holder(there, address, end)
+            && let Some(shadow) = map.get(&holding).cloned()
+        {
+            WINDOWS_SHARED.fetch_add(1, Ordering::Relaxed);
+            note(&shadow);
+            map.insert((start, len), shadow.clone());
+            return Some(shadow);
+        }
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.

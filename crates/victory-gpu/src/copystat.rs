@@ -1012,10 +1012,12 @@ fn log_memory() {
     // the title made and never used.
     tracing::info!(
         "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
-         memory that is in more than one window, and is copied once for each); host lists never \
+         memory that is in more than one window, and is copied once for each); asks given a window \
+         that holds them since the start (VICTORY_WINDOW_SHARE=0: none): {}; host lists never \
          reset since they were made: {}",
         mb(copies[3]),
         mb(crate::shadow::window_cover()),
+        crate::shadow::WINDOWS_SHARED.load(std::sync::atomic::Ordering::Relaxed),
         lists[3],
     );
     if memory_categories() {
