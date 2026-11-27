@@ -969,7 +969,8 @@ extern "system" fn present(
         #[cfg(windows)]
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
-            tracing::info!(hits, misses, "shaders from the cache and translated so far");
+            let refused = crate::shader_cache::refused_count();
+            tracing::info!(hits, misses, refused, "shaders from the cache, translated, and refused in an earlier run, so far");
         }
     }
     #[cfg(all(windows, feature = "diagnostics"))]

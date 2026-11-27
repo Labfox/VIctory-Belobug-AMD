@@ -187,6 +187,9 @@ struct Translate<'a, F> {
     /// The build of the translator, written into the entry.
     source: &'a str,
     ran: AtomicBool,
+    /// Why the translator refused the container, when it did (not an
+    /// error of the store).
+    refused: std::sync::Mutex<Option<String>>,
 }
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<'_, F> {
@@ -199,7 +202,10 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
+        let shader = (self.translate)(&input[32..]).map_err(|e| {
+            *self.refused.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.clone());
+            anyhow::Error::msg(e)
+        })?;
         Ok(encode(&shader, self.source))
     }
 }
@@ -230,12 +236,30 @@ fn cached_by(
         translate,
         source,
         ran: AtomicBool::new(false),
+        refused: std::sync::Mutex::new(None),
     };
+    // A container this build of the translator refused before is not
+    // translated again (thousands of the title's do not translate yet, and
+    // each start translated them all again); any change of the translator
+    // tries them again. `refresh` does too.
+    let refusal = refusal_path(cache, &converter, &input, source);
+    if !refresh && !keep_no_refusals() {
+        if let Ok(why) = std::fs::read_to_string(&refusal) {
+            REFUSED.fetch_add(1, Ordering::Relaxed);
+            return Err(why);
+        }
+    }
     let mut old: Option<HostShader> = None;
     for _ in 0..3 {
         let path = cache
             .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
+            .map_err(|e| {
+                let why = format!("{e:#}");
+                if converter.refused.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+                    remember_refusal(refusal.clone(), why.clone());
+                }
+                why
+            })?;
         if let Some((shader, made_by)) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
             let ran = converter.ran.load(Ordering::Relaxed);
             if !ran && made_by != source.as_bytes() {
@@ -273,6 +297,68 @@ fn cached_by(
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     (converter.translate)(container)
+}
+
+/// Containers the translator refused in an earlier run, not translated
+/// again since the start.
+static REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_SHADER_RETRY=1`: refusals of earlier runs are not served (every
+/// container is translated, as before).
+fn keep_no_refusals() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_RETRY").is_some_and(|v| v == "1"))
+}
+
+/// Where the refusal of `input` by the translator's build `source` is kept:
+/// beside the entry it would have been, named by the build.
+fn refusal_path(cache: &Cache, converter: &dyn Converter, input: &[u8], source: &str) -> PathBuf {
+    let entry = cache.path_for(&victory_pipeline::CacheKey::new(converter, input));
+    let build = &source[..source.len().min(16)];
+    let mut name = entry.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".refused-{build}"));
+    entry.with_file_name(name)
+}
+
+/// Writes a refusal to disk later, on a thread of its own: a start that
+/// meets thousands of them does not wait on the disk for each.
+fn remember_refusal(path: PathBuf, why: String) {
+    use std::sync::Mutex;
+    use std::sync::mpsc::{Sender, channel};
+    static WRITER: OnceLock<Mutex<Sender<(PathBuf, String)>>> = OnceLock::new();
+    let sender = WRITER.get_or_init(|| {
+        let (tx, rx) = channel::<(PathBuf, String)>();
+        let spawned = std::thread::Builder::new()
+            .name("victory shader refusals".into())
+            .spawn(move || {
+                for (path, why) in rx {
+                    let _ = write_atomically(&path, why.as_bytes());
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "refusals of the translator are not kept");
+        }
+        Mutex::new(tx)
+    });
+    let _ = sender.lock().unwrap_or_else(|p| p.into_inner()).send((path, why));
+}
+
+/// Write-then-rename, so a reader never sees half a file.
+fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    std::fs::create_dir_all(dir)?;
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(format!(".tmp-{}", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// Since the start: containers not translated again because an earlier run
+/// had the translator refuse them.
+pub(crate) fn refused_count() -> u64 {
+    REFUSED.load(Ordering::Relaxed)
 }
 
 const MAGIC: &[u8; 4] = b"VSH2";
@@ -601,5 +687,43 @@ mod tests {
         // (Other tests count too; these at least.)
         let (s, r, c) = stale_counts();
         assert!(s >= stale + 2 && r > refreshed && c > changed, "{s} {r} {c}");
+    }
+
+    /// A container the translator refused is not translated again by the
+    /// same build; another build tries it again.
+    #[test]
+    fn refusals_are_kept_for_the_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [7u8; 32];
+        let container = b"a container that does not translate".as_slice();
+        let runs = AtomicU64::new(0);
+        let refuse = |_: &[u8]| -> Result<HostShader, String> {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Err("no".into())
+        };
+        assert!(cached_by(&cache, &build, "build a", container, refuse, false).is_err());
+        // Written on the writer's thread.
+        let converter = Translate {
+            translate: refuse,
+            source: "build a",
+            ran: AtomicBool::new(false),
+            refused: std::sync::Mutex::new(None),
+        };
+        let input = [&build[..], container].concat();
+        let path = refusal_path(&cache, &converter, &input, "build a");
+        for _ in 0..200 {
+            if path.is_file() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let why = cached_by(&cache, &build, "build a", container, refuse, false).unwrap_err();
+        assert!(why.contains("no"), "{why}");
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        assert!(cached_by(&cache, &build, "build b", container, refuse, false).is_err());
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+        assert!(cached_by(&cache, &build, "build a", container, refuse, true).is_err());
+        assert_eq!(runs.load(Ordering::Relaxed), 3);
     }
 }
