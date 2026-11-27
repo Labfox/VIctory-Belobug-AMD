@@ -759,7 +759,11 @@ impl Rig {
     /// A compute shader stores, through a root unordered-access view at
     /// `gpu`, the sum of the buffer's first two words in its third.
     fn shade(&mut self, gpu: u64) -> windows::core::Result<()> {
-        const SOURCE: &str = "#define RS \"UAV(u0)\"\nRWByteAddressBuffer b : register(u0);\n[RootSignature(RS)]\n[numthreads(1, 1, 1)]\nvoid main() { b.Store(8, b.Load(0) + b.Load(4)); }\n";
+        // A structured buffer of words and the root signature made in code:
+        // Wine's compiler (vkd3d-shader) has no `Load` on a
+        // `RWByteAddressBuffer` and embeds no root signature; the probe said
+        // "writes false" for that, not for the memory.
+        const SOURCE: &str = "#define RS \"UAV(u0)\"\nRWStructuredBuffer<uint> b : register(u0);\n[RootSignature(RS)]\n[numthreads(1, 1, 1)]\nvoid main() { b[2] = b[0] + b[1]; }\n";
         let mut code: Option<ID3DBlob> = None;
         // SAFETY: the source and names live through the call; then the
         // blob's own bytes, which hold the root signature too.
@@ -767,7 +771,7 @@ impl Rig {
             D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("inplace"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None)?;
             let code = code.ok_or_else(windows::core::Error::empty)?;
             let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
+            let root = crate::rootsig::of_source(&self.device, SOURCE, "in place probe")?;
             let pso = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
@@ -996,6 +1000,40 @@ unsafe fn section(p: &mut Probe, rig: &mut Rig) {
         // Pages 4..12 of the section at the placeholder's start.
         mem::VirtualFree(hole.cast(), 8 * K64, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER);
         let view = mem::MapViewOfFile3(handle, process, hole.cast(), (4 * K64) as u64, 8 * K64, mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
+        // As renderer port #1 does (`crate::port`): a view of our own of the
+        // same pages, opened from its address; the title's view is the one
+        // the CPU reads and writes.
+        if !view.Value.is_null() {
+            let ours = mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, (4 * K64) as u32, 8 * K64);
+            if ours.Value.is_null() {
+                p.lines.push("a view of our own of a committed section: none to try with".to_owned());
+            } else {
+                let opened = open(&rig.device, From::Part(ours.Value as usize, 8 * K64));
+                p.lines.push(format!("a view of our own of a committed section, opened from its address (OpenExistingHeapFromAddress1, renderer port #1): {}", hr(&opened)));
+                if let Ok(heap) = &opened {
+                    let placed = place(&rig.device, heap, K64 as u64, 2 * K64 as u64);
+                    p.lines.push(format!("  a buffer placed in it: {}", hr(&placed)));
+                    if let Ok(buffer) = &placed {
+                        let memory = hole.add(K64);
+                        fill(memory, 2 * K64, 9);
+                        let reads = rig.fetch(buffer, 0, 2 * K64).is_ok_and(|got| same(memory, &got));
+                        fill(memory, 2 * K64, 99);
+                        let again = rig.fetch(buffer, 0, 2 * K64).is_ok_and(|got| same(memory, &got));
+                        let new: Vec<u8> = (0..K64).map(|i| (i as u8) ^ 0x66).collect();
+                        let writes = rig.store(buffer, 0, &new).is_ok() && same(memory, &new);
+                        memory.cast::<[u32; 3]>().write([40, 2, 0]);
+                        let shaded = rig.shade(buffer.GetGPUVirtualAddress());
+                        let shader = shaded.is_ok() && memory.cast::<[u32; 3]>().read()[2] == 42;
+                        p.lines.push(format!(
+                            "  the GPU reads what the CPU wrote through the title's view: {reads}, and again after a second write: {again}; the title's view shows the GPU's copy {writes} and a shader's write {shader} ({})",
+                            hr(&shaded)
+                        ));
+                    }
+                }
+                drop(opened);
+                mem::UnmapViewOfFile(ours);
+            }
+        }
         let opened = open(&rig.device, From::Section(handle as usize));
         p.lines.push(format!("a section made committed (OpenExistingHeapFromFileMapping): {}", hr(&opened)));
         let mut unmapped = false;

@@ -75,7 +75,22 @@ const MOST: u64 = 512 << 20;
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Read once, here: the switch of renderer port #1.
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| {
+        let asked = std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1");
+        // Under Wine (vkd3d-proton, measured on RADV with GE-Proton11-14) a
+        // heap opened from the address of a view of ours does not alias the
+        // title's view of the same section: the card reads none of what the
+        // title writes there and the title sees none of the card's writes
+        // (`VICTORY_INPLACE_PROBE=1`, "a view of our own of a committed
+        // section"). In place the card would read stale constants.
+        if asked && crate::host::under_wine() {
+            tracing::warn!(
+                "renderer port 1 (VICTORY_PORT_CONSTANTS=1) left off under Wine: a heap opened on a view of ours does not see the title's view there"
+            );
+            return false;
+        }
+        asked
+    })
 }
 
 /// A stretch of title memory opened as a heap through a view of ours.
