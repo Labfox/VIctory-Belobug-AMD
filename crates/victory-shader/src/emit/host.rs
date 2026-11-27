@@ -459,8 +459,8 @@ impl Host {
         vs: &HostShader,
         ps: &HostShader,
     ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
-        let root = self.root_signature(vs, ps)?;
-        let pso = self.pipeline_with(&root, &vs.dxil, &ps.dxil)?;
+        let root = self.root_signature(vs, ps).map_err(|e| format!("root signature: {e}"))?;
+        let pso = self.pipeline_with(&root, &vs.dxil, &ps.dxil).map_err(|e| format!("graphics pipeline: {e}"))?;
         Ok((root, pso))
     }
 

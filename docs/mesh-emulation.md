@@ -19,6 +19,18 @@ emulating them; nothing of it is built yet.
   not supported (RADV's `radv_taskmesh_enabled` needs NGG and GFX10.3), the
   runtime refuses mesh pipelines (`Host::mesh_shaders`), and the draws drop.
   Building one anyway reached RADV and ended the process (fixed in 8911686).
+- **Measured on the Vega** (`victory translate shaders.rpf --pipelines`,
+  GE-Proton11-14, Mesa 26.3.1): all 8,765 mesh programs are refused ("the
+  device has no mesh shaders"); 4,870 pixel shaders' pipelines are refused
+  ("Invalid parameter" from `CreateGraphicsPipelineState`); 195 programs do
+  not translate (geometry stages, as on every GPU). Compute: 2,682 of 2,682.
+- **The 4,870 are barycentrics.** Every one of them reads `SV_Barycentrics`
+  (and sets the "requires barycentrics" feature flag); none of the 7,186 that
+  are made does. RADV enables `VK_KHR_fragment_shader_barycentric` from
+  GFX10.3 only (`radv_physical_device.c:722`). They are the world's material
+  and G-buffer shaders (`PS_DeferredTextured` 602, `PS_MirrorReflectionDeferredTextured`
+  587, `PS_Textured` 350, `PS_AlphaPrepass` 279, ...): the pixel shaders of the
+  mesh draws.
 
 ## Prior art
 
@@ -99,6 +111,14 @@ same value by all three corners. Because every triangle has its own three
 vertex invocations, there is no provoking-vertex question. The pixel shader's
 `PSG1` inputs move into its input signature as constant-interpolated rows: one
 more variant of the pixel shader's translation, keyed on "pulled".
+
+Barycentrics come with it: the same three invocations per triangle write
+`(1,0,0)`, `(0,1,0)` and `(0,0,1)` as two extra outputs (one perspective-
+interpolated, one `noperspective`), and the pulled pixel shader variant reads
+those instead of `SV_Barycentrics`. Without barycentrics in the driver this is
+what makes the world's pixel shaders usable at all; it costs two outputs.
+(Indexed vertex-shader draws share vertices between triangles and cannot do
+this without being expanded; the world's barycentric shaders are mesh ones.)
 
 Order: primitives come out group-major and in primitive order within a group,
 which is the order the console rasterises a mesh dispatch in. Blending and
