@@ -794,9 +794,20 @@ pub(crate) extern "system" fn create_compute_sections(
 /// shaders does not translate, stays refused, as before
 /// (`device::unknown_pipeline`): the title then draws with others.
 ///
+/// `VICTORY_1C8_SKIP_FIRST=<hex digits>`: pipelines one of whose shaders'
+/// hashes begins with one of them are not made (to find, halving, the one
+/// that draws something wrong: run 48's haze).
+///
 /// shortcut: on only with `VICTORY_1C8=1` until a run has shown what the
 /// pipelines draw (run 34: 7,132 of the 10,277 descriptions in the first
 /// 2.5 minutes were mesh + pixel ones, drawing the world).
+#[cfg(windows)]
+fn skipped_by_first(shaders: &[Arc<Shader>]) -> bool {
+    static FIRST: OnceLock<String> = OnceLock::new();
+    let first = FIRST.get_or_init(|| std::env::var("VICTORY_1C8_SKIP_FIRST").unwrap_or_default().to_ascii_lowercase());
+    !first.is_empty() && shaders.iter().any(|s| s.hash.chars().next().is_some_and(|c| first.contains(c)))
+}
+
 pub(crate) extern "system" fn create_graphics_sections(
     this: This,
     desc: *const u8,
@@ -806,7 +817,7 @@ pub(crate) extern "system" fn create_graphics_sections(
     static ON: OnceLock<bool> = OnceLock::new();
     let on = *ON.get_or_init(|| std::env::var_os("VICTORY_1C8").is_some_and(|v| v == "1"));
     #[cfg(windows)]
-    if on && let Some(shaders) = sections_shaders(desc) {
+    if on && let Some(shaders) = sections_shaders(desc).filter(|s| !skipped_by_first(s)) {
         use std::sync::atomic::{AtomicU32, Ordering};
         static MADE: AtomicU32 = AtomicU32::new(0);
         let n = MADE.fetch_add(1, Ordering::Relaxed) + 1;
