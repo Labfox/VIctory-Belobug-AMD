@@ -1028,6 +1028,17 @@ unsafe fn section(p: &mut Probe, rig: &mut Rig) {
                             "  the GPU reads what the CPU wrote through the title's view: {reads}, and again after a second write: {again}; the title's view shows the GPU's copy {writes} and a shader's write {shader} ({})",
                             hr(&shaded)
                         ));
+                        // Through the view the heap was opened on: whether the
+                        // memory is imported at all, or only other views fail.
+                        let own = (ours.Value as *mut u8).add(K64);
+                        fill(own, 2 * K64, 21);
+                        let own_reads = rig.fetch(buffer, 0, 2 * K64).is_ok_and(|got| same(own, &got));
+                        let title_sees = same(memory, std::slice::from_raw_parts(own, 2 * K64));
+                        let new: Vec<u8> = (0..K64).map(|i| (i as u8) ^ 0x77).collect();
+                        let own_writes = rig.store(buffer, 0, &new).is_ok() && same(own, &new);
+                        p.lines.push(format!(
+                            "  through the view it was opened on: the GPU reads the CPU's write {own_reads}, the CPU reads the GPU's {own_writes}; the two views show the same bytes on the CPU {title_sees}"
+                        ));
                     }
                 }
                 drop(opened);

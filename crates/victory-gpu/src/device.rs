@@ -374,7 +374,8 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
         // pointer is known to be mapped.
         #[cfg(windows)]
         let words = |at: usize| -> Option<Vec<u64>> {
-            let mut bytes = [0u8; 128];
+            // 48 words: the descriptions hold more than four sections.
+            let mut bytes = [0u8; 384];
             (at != 0 && crate::host::read_into(at as *const u8, &mut bytes)).then(|| {
                 bytes
                     .as_chunks::<8>().0.iter()
@@ -395,14 +396,18 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
         let sections: Vec<String> = description
             .as_ref()
             .map(|w| {
-                (0..4)
+                // Every word followed by a plausible size (word i a pointer
+                // past the first 64 KiB, word i + 1 under 1 MiB): where it
+                // stands and its first 64 bytes.
+                (1..w.len().saturating_sub(1))
+                    .filter(|&i| w[i] >= 0x10000 && w[i] < 1 << 47 && w[i + 1] > 0 && w[i + 1] < 1 << 20)
                     .map(|i| {
-                        let (at, size) = (w[1 + 2 * i] as usize, w[2 + 2 * i] as usize);
+                        let (at, size) = (w[i] as usize, w[i + 1] as usize);
                         let mut bytes = vec![0u8; size.min(64)];
-                        if at != 0 && crate::host::read_into(at as *const u8, &mut bytes) {
-                            format!("{size:#x}: {}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+                        if crate::host::read_into(at as *const u8, &mut bytes) {
+                            format!("w{i} {at:#x}+{size:#x}: {}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
                         } else {
-                            format!("{size:#x}: unread")
+                            format!("w{i} {at:#x}+{size:#x}: unread")
                         }
                     })
                     .collect()
