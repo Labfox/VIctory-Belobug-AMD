@@ -245,6 +245,24 @@ mod tests {
         assert_eq!(vs.root_uavs, [MESH_OUT_SLOT]);
     }
 
+    /// 16-bit outputs are 32-bit floats on the host: pulled as any other.
+    #[test]
+    fn outputs_of_16_bits_are_pulled_as_floats() {
+        let mut f = form();
+        f.outputs[1].half = true;
+        f.prims[0].half = true;
+        let ps = [
+            element("SV_Position", 0, 3, 0, 4),
+            element("TEXCOORD", 3, 0, 1, 2),
+            element("MATERIALID", 0, 0, 2, 1),
+        ];
+        let vs = build(&f, &ps).expect("built");
+        let c = Container::parse(&vs.dxil).expect("a container");
+        let out = super::super::signature(c.part(FourCC::OSG1).expect("outputs").data).expect("signature");
+        assert!(out.iter().all(|e| e.comp == 9 && !e.half));
+        assert_eq!(out.len(), 3);
+    }
+
     #[test]
     fn a_primitive_id_from_the_mesh_program_is_refused() {
         let mut f = form();
@@ -263,9 +281,10 @@ fn find(list: &[SigElement], e: &SigElement) -> Option<usize> {
 fn build(form: &MeshForm, ps_inputs: &[SigElement]) -> Result<super::HostShader, ShaderError> {
     let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
     let l = form.layout;
-    if form.outputs.iter().chain(&form.prims).any(|e| e.half) {
-        return Err(unsupported("pulled mesh outputs of 16 bits"));
-    }
+    // 16-bit outputs (`half`) need nothing of their own: the host declares
+    // them 32-bit on both sides, the compute form stores each one as a float
+    // (`legacyF16ToF32` as it is written) and the pixel shader reads that
+    // float, so they are pulled as any other output.
     let mut outputs: Vec<(SigElement, Source)> = Vec::new();
     for e in ps_inputs.iter().filter(|e| e.row.is_some()) {
         let source = if e.kind == 0 && e.name.eq_ignore_ascii_case(PULLED_BARYCENTRICS) {
