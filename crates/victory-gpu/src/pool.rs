@@ -68,9 +68,23 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
+/// Spares are kept while both the card's own memory and its two groups
+/// together are under 85 % of their budgets. The two together: on an
+/// integrated GPU under vkd3d-proton the "card's own" group is a share of the
+/// same PC memory as the other (RADV on a Vega 7: 5,464 MB own and 2,732 MB
+/// shared of one 8 GiB limit), so the own group alone never looked full while
+/// the kernel refused submissions for want of memory, with up to 64 empty
+/// blocks of 64 MB kept (and 12 made ahead). A discrete card's shared group is
+/// large and lightly used, so the sum changes little there.
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, shared_budget, shared_used])
+            if keep
+                && u128::from(used) * 100 < u128::from(budget) * 85
+                && u128::from(used + shared_used) * 100 < u128::from(budget + shared_budget) * 85 =>
+        {
+            SPARE_KEPT
+        }
         _ => SPARE,
     }
 }

@@ -1794,9 +1794,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
-        Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
+        //
+        // The two groups together too (as `crate::pool`'s spares): on an
+        // integrated GPU the card's own group is part of the PC's memory the
+        // other one shares, and what does not fit in it goes there.
+        Some([budget, used, shared_budget, shared_used]) => {
+            let ours = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept();
+            ours < budget / 100 * room_percent() && ours + shared_used < (budget + shared_budget) / 100 * room_percent()
         }
         None => filled < WITHOUT_BUDGET,
     }
