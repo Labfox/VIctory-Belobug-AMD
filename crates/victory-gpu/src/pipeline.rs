@@ -60,7 +60,8 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    /// In memory backed by a file ([`spool`]).
+    container: &'static [u8],
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -116,7 +117,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                container: spool::keep(bytes),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
@@ -211,7 +212,7 @@ impl Shader {
         Arc::new(Shader {
             stage,
             hash,
-            container: Vec::new(),
+            container: &[],
             ambient: None,
             probe: None,
             translated: OnceLock::from(Some(t)),
@@ -1002,6 +1003,7 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+mod spool;
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
@@ -1077,7 +1079,7 @@ mod tests {
         pipeline(p)
             .shaders
             .iter()
-            .map(|s| (s.stage, s.container.clone()))
+            .map(|s| (s.stage, s.container.to_vec()))
             .collect()
     }
 
