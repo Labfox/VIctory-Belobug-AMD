@@ -923,7 +923,11 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let BufferSweep { passes, ranges, unwatched } = &mut *kept;
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
-    let slots = if all {
+    // Slots over memory in place that the title has since mapped anew
+    // (renderer port 1): looked at in this pass.
+    let let_go = host.unmake_let_go();
+    crate::port::remade(let_go.len());
+    let mut slots = if all {
         ranges.0.clear();
         host.buffer_slots()
     } else if heap_spread() {
@@ -936,6 +940,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     } else {
         changed
     };
+    slots.extend(let_go);
     *passes += 1;
     // Whether the device was there before the pass: a view that removes
     // it is named below.

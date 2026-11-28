@@ -353,6 +353,13 @@ fn touches(at: usize, len: usize) -> bool {
     hi != 0 && (at as u64) < hi && (at as u64).saturating_add(len as u64) > BOUNDS[0].load(Ordering::Relaxed)
 }
 
+/// `n` view-heap slots over memory let go were made anew.
+pub(crate) fn remade(n: usize) {
+    REMADE.fetch_add(n as u64, Ordering::Relaxed);
+}
+
+static REMADE: AtomicU64 = AtomicU64::new(0);
+
 /// A fill of upload memory read `len` bytes at `src` on the CPU.
 pub(crate) fn filled(src: usize, len: usize) {
     if touches(src, len) {
@@ -381,7 +388,7 @@ pub(crate) fn log(frames: f64) {
         "renderer port 1 (VICTORY_PORT_CONSTANTS=1): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
          (no host copy, nothing sent up or fetched back for them); per frame on the CPU: {:.0} fills read out of them ({:.1} KB), {:.1} buffer copies \
          touching them ({:.1} KB); since the start refused: {} not one stretch of a section, {} not committed, {} by the host, {} no buffer; {} regions \
-         forgotten (other pages mapped there)",
+         forgotten (other pages mapped there); {} view-heap slots made anew over memory mapped again",
         s[0],
         s[1] >> 20,
         s[2],
@@ -394,6 +401,7 @@ pub(crate) fn log(frames: f64) {
         s[5],
         s[6],
         s[7],
+        REMADE.load(Ordering::Relaxed),
     );
 }
 

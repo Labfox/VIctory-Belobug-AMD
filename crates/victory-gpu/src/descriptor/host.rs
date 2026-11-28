@@ -170,6 +170,9 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Title slots that view a buffer over title memory in place, with that
+    /// buffer's address ([`HostHeap::unmake_let_go`]).
+    in_place: Mutex<std::collections::HashMap<u32, usize>>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -1757,6 +1760,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            in_place: Mutex::default(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -2935,6 +2939,15 @@ impl HostHeap {
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
+        if index < self.count && crate::port::on() {
+            use windows::core::Interface;
+            let buffer = resource.as_ref().map(|r| r.as_raw().addr());
+            let mut in_place = self.in_place.lock().unwrap_or_else(|e| e.into_inner());
+            match buffer.filter(|&b| crate::shadow::placed_buffer(b).is_some()) {
+                Some(buffer) => in_place.insert(index, buffer),
+                None => in_place.remove(&index),
+            };
+        }
         let old = {
             use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -2952,6 +2965,30 @@ impl HostHeap {
     }
 
     /// What slot `index` views.
+    /// Makes null again the title slots that view title memory in place
+    /// which has since been let go, and returns them: [`HostHeap::mirror`]
+    /// then makes them from what is there now. A slot the title has not
+    /// written again would otherwise show the pages that were there before
+    /// for good (a copy is refreshed under its slot; a buffer in place
+    /// cannot be).
+    pub(crate) fn unmake_let_go(&self) -> Vec<u32> {
+        let gone: Vec<(u32, usize)> = {
+            let in_place = self.in_place.lock().unwrap_or_else(|e| e.into_inner());
+            in_place.iter().map(|(&i, &b)| (i, b)).filter(|&(_, b)| crate::shadow::placed_buffer(b) != Some(true)).collect()
+        };
+        let mut made = Vec::new();
+        for (index, buffer) in gone {
+            use windows::core::Interface;
+            let _made = self.made.lock(index);
+            // (Not made again from other memory meanwhile.)
+            if self.kept_in(index).is_some_and(|r| r.as_raw().addr() == buffer) {
+                self.unmake(index);
+                made.push(index);
+            }
+        }
+        made
+    }
+
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }

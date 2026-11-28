@@ -2636,6 +2636,7 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
+            placed_buffers().remove(&windows::core::Interface::as_raw(&self.buffer).addr());
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
             return;
@@ -3239,6 +3240,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
+        placed_buffers().insert(windows::core::Interface::as_raw(&shadow.buffer).addr(), true);
         shadow
     }
 
@@ -5200,6 +5202,21 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
         .map(|(k, e)| (k.0, e.end - k.0))
 }
 
+/// Buffers over title memory in place that live, by their address: whether
+/// the memory is still what they show (`false` once [`in_place_let_go`] took
+/// them out of the tables).
+static PLACED_BUFFERS: Mutex<BTreeMap<usize, bool>> = Mutex::new(BTreeMap::new());
+
+fn placed_buffers() -> std::sync::MutexGuard<'static, BTreeMap<usize, bool>> {
+    PLACED_BUFFERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether `buffer` (its address) is title memory in place, and if so
+/// whether it still shows what the title has there.
+pub(crate) fn placed_buffer(buffer: usize) -> Option<bool> {
+    placed_buffers().get(&buffer).copied()
+}
+
 /// Title memory `[at, at + len)` is about to show something else or be
 /// given up: what is in place there (`crate::inplace`) is taken out of the
 /// tables, so that the next ask makes a copy or opens the memory anew, and
@@ -5234,6 +5251,9 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     }
     let n = gone.len() as u64;
     for shadow in gone {
+        if let Some(shows) = placed_buffers().get_mut(&windows::core::Interface::as_raw(&shadow.buffer).addr()) {
+            *shows = false;
+        }
         crate::host::retire(shadow);
     }
     n
