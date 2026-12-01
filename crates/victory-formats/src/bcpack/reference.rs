@@ -202,8 +202,9 @@ impl Tables {
                 (ep, ix)
             })
             .collect();
+        let all = super::bc7_dictionary();
         let bc7 = (0..DICTIONARY)
-            .map(|_| {
+            .map(|k| {
                 let mut ep = Bc7Ep {
                     ctrl: r.u16(),
                     ..Default::default()
@@ -215,10 +216,15 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Unused: the widths again in all entries but the first.
-                r.u16();
-                // Only 15 slots for set 1, which no entry uses (0 bits).
-                for v in &mut ix.ix.as_flattened_mut()[..31] {
+                // 32 indices, as the decoder's tables read them
+                // (`super::bc7_dictionary`).
+                let n = if k == 0 || all {
+                    32
+                } else {
+                    r.u16();
+                    31
+                };
+                for v in &mut ix.ix.as_flattened_mut()[..n] {
                     *v = r.u16() as i16;
                 }
                 (ep, ix)
@@ -663,7 +669,7 @@ fn nibbles(b: u8, odd_first: bool) -> [i16; 2] {
 
 /// Index residual plus reference, both left-aligned to 16 bits at their own
 /// widths, back to `bits` bits (signed).
-fn add_index(cur: i16, bits: u8, refv: i16, ref_bits: u8) -> i16 {
+pub(super) fn add_index(cur: i16, bits: u8, refv: i16, ref_bits: u8) -> i16 {
     let up = |v: i16, b: u8| {
         if b == 0 || b > 16 {
             0
