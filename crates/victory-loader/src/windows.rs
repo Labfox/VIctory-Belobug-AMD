@@ -84,6 +84,18 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
+    // Title patches, each checked against the 1.0.2.1 executable's hash and
+    // the bytes it replaces (`crate::hooks`): its watchdog (unless
+    // VICTORY_NO_WATCHDOG=0) and, if asked for, a longer game step.
+    if crate::hooks::watchdog_disarmed(std::env::var(crate::hooks::NO_WATCHDOG_ENV).ok().as_deref()) {
+        // SAFETY: just mapped, and no title code has run.
+        let applied = unsafe { crate::hooks::disarm_watchdog(loaded.base(), &prepared.original_hash) };
+        if applied > 0 {
+            tracing::info!(applied, "the title's watchdog quieted ({}=0: left alone)", crate::hooks::NO_WATCHDOG_ENV);
+        }
+    }
+    // SAFETY: as above.
+    unsafe { crate::hooks::max_step(loaded.base(), &prepared.original_hash) };
     tracing::info!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),

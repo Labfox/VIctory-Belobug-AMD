@@ -30,6 +30,8 @@ pub mod descriptor_sites;
 pub mod frame_rate;
 pub mod glass_ssr;
 #[cfg(windows)]
+mod hooks;
+#[cfg(windows)]
 mod minidump;
 pub mod prepare;
 pub(crate) mod publish;
