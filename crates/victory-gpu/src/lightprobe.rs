@@ -322,6 +322,6 @@ mod tests {
         // (Under Wine the lux pass is not made: its compiler has no `Load4`
         // on a `RWByteAddressBuffer`.)
         let lux = pipeline(&host.device, "LUX", RS_LUX, s!("lux"));
-        assert!(lux.is_ok() || crate::host::under_wine(), "lux pass: {:?}", lux.err());
+        assert!(lux.is_ok() || crate::host::wine_compiler(), "lux pass: {:?}", lux.err());
     }
 }

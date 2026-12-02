@@ -23,6 +23,11 @@
 # The D3D12 and DXGI DLLs must be Proton's (vkd3d-proton, DXVK), not Wine's built-in ones,
 # which are vkd3d: no mesh shaders, no SM 6.6. Proton's own launcher sets that; Proton's
 # `wine`, run directly as here, needs WINEDLLOVERRIDES.
+#
+# The HLSL compiler should be Microsoft's d3dcompiler_47 too: Wine's own (vkd3d-shader)
+# refuses most of the layer's compute passes (stores to indexed groupshared memory, isnan,
+# GetDimensions on RW textures). It is loaded when the prefix has it (`winetricks
+# d3dcompiler_47`) or it lies beside victory.exe; else this says how to get it.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 
@@ -50,6 +55,17 @@ wine="$proton/files/bin/wine"
 [[ -x "$wine" ]] || { echo "No Proton found. Get one: GAMEID=umu-0 PROTONPATH=GE-Proton umu-run wineboot -u" >&2; exit 1; }
 export WINEPREFIX="${WINEPREFIX:-$HOME/.local/share/victory/prefix}"
 [[ -d "$WINEPREFIX/drive_c" ]] || { echo "No prefix at $WINEPREFIX. Make it: GAMEID=umu-0 WINEPREFIX=$WINEPREFIX PROTONPATH=GE-Proton umu-run wineboot -u" >&2; exit 1; }
+
+# Microsoft's HLSL compiler if it is there (Wine's own DLLs say "Wine builtin DLL" or "Wine
+# placeholder DLL" in their first bytes).
+native_compiler() { [[ -f "$1" ]] && ! head -c 128 "$1" | grep -aqE 'Wine (builtin|placeholder) DLL'; }
+compiler=""
+if native_compiler "$(dirname "$victory")/d3dcompiler_47.dll" || native_compiler "$WINEPREFIX/drive_c/windows/system32/d3dcompiler_47.dll"; then
+    compiler=";d3dcompiler_47=n"
+else
+    echo "Wine's own HLSL compiler is in use: most of the layer's compute passes will not build (argument clamps, indirect light)." >&2
+    echo "Get Microsoft's into the prefix once: GAMEID=umu-0 WINEPREFIX=$WINEPREFIX PROTONPATH=GE-Proton umu-run winetricks d3dcompiler_47" >&2
+fi
 
 # (Settings left over in this shell go, as in play.ps1; where your files are stays.)
 while IFS='=' read -r name _; do
@@ -85,7 +101,7 @@ if [[ $shared == 1 ]]; then
 fi
 for kv in "${more[@]}"; do export "${kv?}"; done
 
-export WINEDLLOVERRIDES="d3d12=n;d3d12core=n;dxgi=n;d3d11=n;d3d10core=n${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+export WINEDLLOVERRIDES="d3d12=n;d3d12core=n;dxgi=n;d3d11=n;d3d10core=n$compiler${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
 export WINEDEBUG="${WINEDEBUG:--all}"
 # vkd3d-proton's pipeline cache, kept out of the checkout.
 export VKD3D_SHADER_CACHE_PATH="${VKD3D_SHADER_CACHE_PATH:-$HOME/.cache/victory/vkd3d}"

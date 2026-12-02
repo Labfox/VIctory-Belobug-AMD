@@ -129,6 +129,44 @@ pub(crate) fn under_wine() -> bool {
     })
 }
 
+/// Whether `D3DCompile` is Wine's own: its `d3dcompiler_47.dll` is a Wine
+/// builtin, whose HLSL compiler is vkd3d-shader's. That one (1.19, checked
+/// with vkd3d-compiler on our sources) embeds no `[RootSignature]`, and
+/// refuses stores and atomics to indexed groupshared memory, `isnan` and
+/// `GetDimensions` on a `RWTexture`: most of our compute passes (the
+/// argument clamps, the indirect light stand-in) are not made with it.
+/// Microsoft's compiler in the prefix (`winetricks d3dcompiler_47`, loaded
+/// with `WINEDLLOVERRIDES=d3dcompiler_47=n`, as `scripts/play-linux.sh`
+/// does when it is there) makes them all.
+pub(crate) fn wine_compiler() -> bool {
+    static BUILTIN: OnceLock<bool> = OnceLock::new();
+    *BUILTIN.get_or_init(|| {
+        if !under_wine() {
+            return false;
+        }
+        // SAFETY: a module of this process (imported, so loaded): its
+        // first 0x60 bytes are its headers. Wine's builtin modules carry
+        // "Wine builtin DLL" after the DOS header, where Microsoft's have
+        // the DOS stub's message.
+        let builtin = unsafe {
+            GetModuleHandleW(w!("d3dcompiler_47.dll")).is_ok_and(|module| {
+                let bytes = std::slice::from_raw_parts((module.0 as *const u8).add(0x40), 0x20);
+                bytes.windows(16).any(|w| w == b"Wine builtin DLL")
+            })
+        };
+        if builtin {
+            tracing::warn!(
+                "D3DCompile is Wine's own (vkd3d-shader): most of the layer's compute passes do not build with it \
+                 (argument clamps, indirect light); `winetricks d3dcompiler_47` in the prefix, and \
+                 scripts/play-linux.sh loads Microsoft's"
+            );
+        } else {
+            tracing::info!("D3DCompile is Microsoft's d3dcompiler_47 (native in the Wine prefix)");
+        }
+        builtin
+    })
+}
+
 /// The host device's memory architecture; all false before the device is
 /// made or when the driver does not say.
 pub(crate) fn architecture() -> Architecture {
@@ -1368,6 +1406,7 @@ fn create() -> windows::core::Result<Host> {
                     uma = architecture.uma,
                     cache_coherent_uma = architecture.cache_coherent_uma,
                     wine = under_wine(),
+                    wine_compiler = wine_compiler(),
                     "host D3D12 adapter"
                 );
                 if architecture.uma {

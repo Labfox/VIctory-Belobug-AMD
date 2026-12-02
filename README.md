@@ -159,6 +159,14 @@ scripts/play-linux.sh --exe <path of your copy's executable> --low-memory
 
 Wine's own `d3d12.dll` is vkd3d, without mesh shaders or SM 6.6: the launcher
 makes Wine load Proton's vkd3d-proton and DXVK instead (`WINEDLLOVERRIDES`).
+Wine's own HLSL compiler (vkd3d-shader) does not build most of the layer's
+compute passes (it has no stores to indexed groupshared memory, among others), so
+install Microsoft's into the prefix once; the launcher then loads it:
+
+```sh
+GAMEID=umu-0 WINEPREFIX=~/.local/share/victory/prefix PROTONPATH=GE-Proton umu-run winetricks d3dcompiler_47
+```
+
 Under Wine, `D3DCompile` is vkd3d-shader's, which embeds no `[RootSignature]`,
 so the layer's own passes make their root signatures in code (`crates/victory-gpu/src/rootsig.rs`;
 the fixes of DoubleGhosty/cool_fox#10). `--low-memory` is for 16 GB PCs and integrated

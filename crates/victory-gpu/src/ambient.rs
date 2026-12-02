@@ -532,14 +532,15 @@ fn lights_level() -> f32 {
     if matches!(set(), Set::Estimate(_)) { crate::live::AMBIENT_LIGHTS.get().max(0.0) } else { 0.0 }
 }
 
-/// (Never under Wine: the march is made empty there, `march_laser`.)
+/// (Never with Wine's own compiler: the march is made empty there,
+/// `march_laser`.)
 fn laser_depth_on() -> bool {
-    crate::live::LASER_DEPTH.get() && !crate::host::under_wine()
+    crate::live::LASER_DEPTH.get() && !crate::host::wine_compiler()
 }
 
-/// (Never under Wine, as [`laser_depth_on`].)
+/// (Never with Wine's own compiler, as [`laser_depth_on`].)
 fn particle_depth_on() -> bool {
-    crate::live::PARTICLE_DEPTH.get() && !crate::host::under_wine()
+    crate::live::PARTICLE_DEPTH.get() && !crate::host::wine_compiler()
 }
 
 /// Default upper-bound multiple for the alpha light froxels when
@@ -2693,7 +2694,8 @@ unsafe impl Sync for Pass {}
 /// The root signature of the passes (the source's `#define <rs>` string)
 /// and those of `parts` (the part's definition and entry point), compiled
 /// from `source`. The root signature is made here, not taken from the
-/// shader: Wine's compiler embeds none. Under Wine `WINE` is defined too.
+/// shader: Wine's compiler embeds none. With Wine's own compiler
+/// (`crate::host::wine_compiler`) `WINE` is defined too.
 fn pipelines_from<const N: usize>(
     device: &ID3D12Device,
     source: &str,
@@ -2701,7 +2703,7 @@ fn pipelines_from<const N: usize>(
     parts: [(&str, windows::core::PCSTR); N],
 ) -> windows::core::Result<(ID3D12RootSignature, [ID3D12PipelineState; N])> {
     let root = Some(crate::rootsig::of_define(device, source, rs, "indirect light stand-in")?);
-    let wine = if crate::host::under_wine() { "#define WINE\n" } else { "" };
+    let wine = if crate::host::wine_compiler() { "#define WINE\n" } else { "" };
     let mut made = Vec::with_capacity(N);
     for (part, entry) in parts {
         let code = crate::host::compile(&format!("{wine}#define {part}\n{source}"), entry, s!("cs_5_1"))?;
