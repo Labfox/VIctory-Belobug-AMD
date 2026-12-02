@@ -7286,6 +7286,11 @@ fn fresh_constant(
     size: u32,
     held: Option<&mut crate::descriptor::host::Held>,
 ) {
+    // A null view (`descriptor::create_cbv` given no description).
+    if address == 0 {
+        host.make_null(index);
+        return;
+    }
     // Renderer port 5: title memory in place is the card's to read where it
     // is; nothing is copied.
     if crate::port_cbv::in_place_on() {

@@ -593,6 +593,17 @@ pub(super) const LOOP_LIMIT: u32 = 1 << 20;
 const MESH_SPLIT: u32 = 4;
 const MESH_QUARTER: u32 = 32;
 
+/// `v_div_fixup_f32` resolves its zero cases (0/y, x/inf) before a NaN
+/// quotient, as the ISA orders them; a NaN quotient there gave infinity where
+/// 0 belongs. After DoubleGhosty/cool_fox 2b2b00fa and
+/// trustno1-coder/VIctory-NVIDIA feb90ade, through voidopcode/vilocity
+/// 83bcc2a and ProjectLeonida/mandy 1341d658b (GPL-3.0).
+/// `VICTORY_DIV_FIXUP_ZERO_FIRST=0` restores the old lowering.
+fn div_fixup_zero_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DIV_FIXUP_ZERO_FIRST").is_none_or(|v| v != "0"))
+}
+
 /// Whether mesh programs whose outputs pass the host's 32 KiB at 128 vertices
 /// are split over host groups ([`MESH_SPLIT`]; `VICTORY_MESH_SPLIT=0`: they
 /// are declared past the cap, which D3D12 does not allow and AMD's driver
