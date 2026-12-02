@@ -1615,7 +1615,9 @@ fn take_batch_buffer(size: u64) -> Option<ID3D12Resource> {
     }
     // (Named only by the list that takes it, recorded from now on: no wait
     // for its mapping. 7,289 waits of one run.)
-    let made = host()?.later_uav_buffer(size)?;
+    // 64 KiB: placed together (`crate::card_pool`), not 256 KiB of the card each.
+    let host = host()?;
+    let made = crate::card_pool::buffer(&host.device, size).or_else(|| host.later_uav_buffer(size))?;
     name(&made, || format!("indirect batches {size:#x}"));
     Some(made)
 }
@@ -8745,7 +8747,9 @@ impl HostList {
         }
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
         // (Named only by this list from now on: no wait for its mapping.)
-        let buffer = host()?.later_uav_buffer(256)?;
+        // 256 bytes per list: placed together (`crate::card_pool`).
+        let host = host()?;
+        let buffer = crate::card_pool::buffer(&host.device, 256).or_else(|| host.later_uav_buffer(256))?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
@@ -8826,7 +8830,8 @@ impl HostList {
             .saturating_mul(2)
             .max(needed)
             .next_multiple_of(64 << 10);
-        let buffer = host()?.uav_buffer(alloc)?;
+        let host = host()?;
+        let buffer = crate::card_pool::buffer(&host.device, alloc).or_else(|| host.uav_buffer(alloc))?;
         name(&buffer, || format!("indirect arguments {alloc:#x}"));
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
