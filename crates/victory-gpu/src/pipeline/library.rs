@@ -675,7 +675,10 @@ pub(crate) fn pipeline(
 /// last save and `SAVE_EVERY` has passed (or `now`).
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+    // Every minute, not every 20 s: under Wine each save made its server
+    // wait on the disk (see `write_atomically`), and the lists only help the
+    // next run's start; the end of a run saves them all (`save(true)`).
+    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -787,18 +790,55 @@ fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Res
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
 /// `path`: a reader never sees a part. Serialised so concurrent worker and
 /// shutdown saves do not race on the same staging file or target rename.
+///
+/// Skipped when the file holds `bytes` already. Under Wine the opening,
+/// closing and renaming are done by the server, one thread for the whole
+/// process, and while it waits on the disk every thread that asks it
+/// anything waits too (a log line, a present, the title's own files): with
+/// the cache on a disk the title's streaming keeps busy, these saves took 2
+/// to 8 s and everything stood still for as long. ext4 writes out a file's
+/// unwritten data when it is renamed over another (`auto_da_alloc`), in the
+/// thread that renames: the server. So the new file is flushed first, here,
+/// by this thread, and the server's rename finds nothing left to write.
+/// (lobomfz/VIctory-xmem d8fd34b4f, Luniiya.)
 fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
     use std::sync::atomic::AtomicU64;
     static WRITING: Mutex<()> = Mutex::new(());
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    /// What each file was last written with (or read holding) by this run.
+    static WRITTEN: Mutex<Option<std::collections::HashMap<PathBuf, [u8; 32]>>> = Mutex::new(None);
     let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let hash = *blake3::hash(bytes).as_bytes();
+    {
+        let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let written = written.get_or_insert_default();
+        let before = written
+            .get(path)
+            .copied()
+            .or_else(|| std::fs::read(path).ok().map(|old| *blake3::hash(&old).as_bytes()));
+        if before == Some(hash) {
+            written.insert(path.to_owned(), hash);
+            return Ok(());
+        }
+    }
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".tmp-{}-{n}", std::process::id()));
     let tmp = path.with_file_name(name);
-    let res = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    let res = std::fs::File::create(&tmp)
+        .and_then(|mut f| {
+            f.write_all(bytes)?;
+            if path.exists() {
+                f.sync_data()?;
+            }
+            Ok(())
+        })
+        .and_then(|()| std::fs::rename(&tmp, path));
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
+    } else {
+        WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(path.to_owned(), hash);
     }
     res
 }
