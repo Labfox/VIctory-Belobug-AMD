@@ -16,6 +16,11 @@
 # --build B      target/x86_64-pc-windows-msvc/B (diag, the default, or release); scripts/build-linux.sh makes it
 # Anything after `--` is passed as KEY=VALUE settings: -- VICTORY_PANEL=1
 #
+# RAM: the title runs under a memory cap of its own (systemd-run --user --scope): what is
+# available at the start less KEEP_FREE_MB (2048), at least 2048 MiB, with 2 GiB of swap, so
+# that when memory runs out the kernel ends the title, not the desktop's programs (on the
+# Vega 7 the card's memory is the PC's). RAM_CAP=0: no cap. After lobomfz/VIctory-xmem run.sh.
+#
 # Proton: $PROTON_DIR, else the newest GE-Proton under ~/.local/share/Steam/compatibilitytools.d
 # (`umu-run` with PROTONPATH=GE-Proton downloads one). Prefix: $WINEPREFIX, else
 # ~/.local/share/victory/prefix, made by umu-run or Proton on first use.
@@ -41,7 +46,7 @@ while [[ $# -gt 0 ]]; do
         --shared-views) shared=1; shift ;;
         --build) build="$2"; shift 2 ;;
         --) shift; more=("$@"); break ;;
-        -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
         *) echo "unknown option $1 (--help)" >&2; exit 1 ;;
     esac
 done
@@ -111,4 +116,16 @@ mkdir -p "$VKD3D_SHADER_CACHE_PATH"
 abs="$(realpath "$exe")"
 winexe="Z:${abs//\//\\}"
 cd "$root"   # victory.toml is looked for here
-exec "$wine" "$victory" run "$winexe" --execute "${console[@]}"
+if [[ "${RAM_CAP:-1}" == 0 ]] || ! command -v systemd-run >/dev/null; then
+    exec "$wine" "$victory" run "$winexe" --execute "${console[@]}"
+fi
+avail=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+cap=$((avail - ${KEEP_FREE_MB:-2048}))
+(( cap < 2048 )) && cap=2048
+echo "RAM: the title may use $cap MiB ($avail MiB available, ${KEEP_FREE_MB:-2048} kept free; RAM_CAP=0: no cap)"
+if (( cap < ${WANT_RAM_MB:-8192} )); then
+    echo "  that is little for the world: it may swap and stutter. Close what holds memory (largest now):"
+    ps -eo rss=,comm= --sort=-rss | head -5 | awk '{printf "    %6d MiB  %s\n", $1/1024, $2}'
+fi
+exec systemd-run --user --scope --collect -q --unit "victory-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
+    "$wine" "$victory" run "$winexe" --execute "${console[@]}"
