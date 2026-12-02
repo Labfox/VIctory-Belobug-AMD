@@ -172,6 +172,11 @@ impl Rec {
         self.any.store(!held.0.is_empty(), Relaxed);
     }
 
+    /// The list itself, for its identity only: nothing held is recorded.
+    pub(crate) fn raw(&self) -> &ID3D12GraphicsCommandList {
+        &self.list
+    }
+
     /// The list for state that no barrier has to go before: the root
     /// signature, the pipeline, view heaps, root constants, root views,
     /// vertex/index buffers, targets, topology, viewports, scissors, blend
