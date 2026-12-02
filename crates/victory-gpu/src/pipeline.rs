@@ -501,6 +501,9 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// Its draws and dispatches are left out ([`skipped_hash`]).
+    #[cfg(windows)]
+    skip: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -553,7 +556,7 @@ pub(crate) fn making() -> u64 {
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
         .split(',')
@@ -573,25 +576,50 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
-fn skipped_shader(p: &Pipeline) -> Option<&str> {
+/// The first pass of the title's motion blur, its downsample
+/// (`CS_MotionBlurDownSample*`, four variants): left out unless
+/// `VICTORY_MOTION_BLUR=1`, so the later passes find no movement and blur
+/// nothing. The title blurs by one frame's movement, so below its 30 fps the
+/// smears grow, and its tiles paste blocks of an older picture on camera
+/// turns; leaving out a later pass instead pastes stale tiles
+/// (`PS_MotionBlurLowRes`) or keeps old movement (`ProcessNeighborhood`).
+/// After ProjectLeonida/mandy 504ea0e41 and voidopcode/vilocity a0aa988.
+#[cfg(windows)]
+const MOTION_BLUR: [&str; 4] = ["51e19585b4753814", "aaabcd7a8ec90db8", "9f3ecb8d133084bf", "2a00e6082220d9a5"];
+
+/// The shader hashes whose pipelines are left out: `VICTORY_SKIP_PIPELINES`,
+/// and [`MOTION_BLUR`] unless `VICTORY_MOTION_BLUR=1`.
+#[cfg(windows)]
+fn skip_hashes() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
+    HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
-    });
-    if hashes.is_empty() {
-        return None;
-    }
-    p.shaders
-        .iter()
-        .find(|shader| hashes.contains(&shader.hash))
-        .map(|shader| shader.hash.as_str())
+        let mut hashes = parse_skip_hashes(&value);
+        if std::env::var_os("VICTORY_MOTION_BLUR").is_none_or(|v| v != "1") {
+            hashes.extend(MOTION_BLUR.iter().map(|h| (*h).to_owned()));
+        }
+        hashes
+    })
+}
+
+/// Which of `shaders` puts its pipeline among those left out
+/// ([`skip_hashes`]).
+#[cfg(windows)]
+fn skipped_hash(shaders: &[Arc<Shader>]) -> Option<&str> {
+    let hashes = skip_hashes();
+    shaders.iter().find(|shader| hashes.contains(&shader.hash)).map(|shader| shader.hash.as_str())
 }
 
 #[cfg(all(windows, feature = "diagnostics"))]
+fn skipped_shader(p: &Pipeline) -> Option<&str> {
+    skipped_hash(&p.shaders)
+}
+
+/// Whether the draws and dispatches of `this` are left out (in every build:
+/// [`MOTION_BLUR`]).
+#[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(pipeline(this)).is_some()
+    !this.is_null() && pipeline(this).skip
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -670,6 +698,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        skip: skipped_hash(&shaders).is_some(),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

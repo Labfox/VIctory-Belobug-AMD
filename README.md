@@ -72,6 +72,7 @@ describe which lighting paths run and the remaining rendering issues.
 | `VICTORY_AMBIENT_SETTLE` | How fast light settles after walking indoors (on by default, `250,3`; `0` turns it off) |
 | `VICTORY_NO_WATCHDOG=0` | Leaves the title's watchdog alone. By default it is quieted (1.0.2.1 executable only): the title no longer ends itself when its main thread stalls 30 s, which a long load or the driver making pipelines reaches on a slow GPU |
 | `VICTORY_SIM_MAX_STEP_MS=100` | Game time keeps up with the clock below 15 fps (`100`, `125`, `200` or `250`; the title's own step stops at 67 ms a frame). `scripts/play-linux.sh` sets 100 |
+| `VICTORY_MOTION_BLUR=1` | The title's own motion blur. Left out by default: it blurs by one frame's movement, so below 30 fps its smears grow and its tiles paste blocks of an older picture on camera turns |
 | `VICTORY_TEXTURE_STORE=1` | Converted textures kept between runs (about 8 ms a frame for now: off) |
 | `VICTORY_KBM_GTA=1` | Optional GTA V PC-style keyboard and mouse mapping on the stand-in pad: `F2` or `` ` `` (`~`) toggles mouse-look and auto-hides the cursor while locked (`Esc`/`P`/focus loss unlocks and restores it), LMB/RMB = RT/LT, MMB/`C` = R3, `Shift` = A, `Space` = X, `R` = B, `F` = Y, `Tab` = LB, `Q` = RB, `Ctrl` = L3, `E` = D-pad Right, `V` = View. Tune with `VICTORY_MOUSE_SENS` (default `1.0`) and `VICTORY_MOUSE_INVERT_Y=1` (or pass via `scripts\play.ps1 -More @{VICTORY_KBM_GTA='1'}`) |
 
