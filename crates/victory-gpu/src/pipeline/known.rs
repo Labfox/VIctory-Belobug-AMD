@@ -289,6 +289,11 @@ pub fn format_bad_entry(key: &str, fingerprint: &str, reason: &str) -> String {
 /// (`<key> ...`) continue to apply regardless of fingerprint.
 pub fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
     let mut keys = HashSet::new();
+    // The rest of a line after `n` words: the end it records.
+    let rest = |line: &str, n: usize| line.split_whitespace().skip(n).collect::<Vec<_>>().join(" ");
+    // An entry whose recorded end was not the compiler's ([`ends_compiler`])
+    // is passed over: lists written before that check named those too.
+    let by_compiler = |why: String| why.is_empty() || ends_compiler(&why);
     for line in text.lines() {
         let line = line.trim_start();
         if line.is_empty() || line.starts_with('#') {
@@ -302,21 +307,42 @@ pub fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
             if let Some(fp) = second.strip_prefix("fp=")
                 && is_hex(fp, 16)
             {
-                if fp == fingerprint {
+                if fp == fingerprint && by_compiler(rest(line, 2)) {
                     keys.insert(first.to_owned());
                 }
                 continue;
             }
             if is_hex(first, 16) && is_hex(second, 32) {
-                if first == fingerprint {
+                if first == fingerprint && by_compiler(rest(line, 2)) {
                     keys.insert(second.to_owned());
                 }
                 continue;
             }
         }
-        keys.insert(first.to_owned());
+        if by_compiler(rest(line, 1)) {
+            keys.insert(first.to_owned());
+        }
     }
     keys
+}
+
+/// Whether a warm worker's end, as `victory warm` words it, means the
+/// driver's compiler crashed or hung on its pipeline: an exception code
+/// (`0xC...`, what a worker ends with on a crash) or no answer in time. An
+/// ordinary exit code is not: a worker that could not write its cache (a
+/// full disk exits with 2) leaves a pipeline the compiler never failed on,
+/// which the title then left out for good. (After lobomfz/VIctory-xmem
+/// 0c918f190, TreXito.)
+pub fn ends_compiler(why: &str) -> bool {
+    let Some(code) = why.trim().strip_prefix("exit code: ") else {
+        return true;
+    };
+    let code = code.trim();
+    let code = match code.strip_prefix("0x").or_else(|| code.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => code.parse::<i64>().ok().map(|c| c as u32),
+    };
+    code.is_none_or(|c| c >= 0xC000_0000)
 }
 
 /// The translations of earlier runs are in `dir` (the pipeline library is
@@ -769,6 +795,29 @@ mod fault_log {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a crash or a hang counts as the compiler's; an ordinary exit
+    /// code does not, and earlier lines recording one are passed over.
+    #[test]
+    fn only_the_compilers_ends_leave_a_pipeline_out() {
+        assert!(ends_compiler("exit code: 0xc0000005"));
+        assert!(ends_compiler("exit code: -1073741819"));
+        assert!(ends_compiler("no answer in 120 s"));
+        assert!(!ends_compiler("exit code: 2"));
+        assert!(!ends_compiler("exit code: 0x1"));
+        let fp = "1111111111111111";
+        let key = "0123456789abcdef0123456789abcdef";
+        let other = "fedcba9876543210fedcba9876543210";
+        let text = format!(
+            "{key} fp={fp} exit code: 0xc0000005\n{other} fp={fp} exit code: 2\n# a comment\n"
+        );
+        let keys = parse_bad_keys(&text, fp);
+        assert!(keys.contains(key));
+        assert!(!keys.contains(other));
+        assert!(parse_bad_keys(&format!("{other} exit code: 2"), fp).is_empty());
+        assert!(parse_bad_keys(&format!("{fp} {other} exit code: 2"), fp).is_empty());
+        assert_eq!(parse_bad_keys(&format!("{fp} {other}"), fp).len(), 1);
+    }
 
     #[test]
     fn failed_open_retries_before_later_records() {

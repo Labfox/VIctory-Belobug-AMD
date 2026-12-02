@@ -283,7 +283,13 @@ pub fn run(
         },
         |n, why| {
             println!("pipeline {n} {}: {why}", keys[n]);
-            let _ = writeln!(lock(&bad_out), "{}", known::format_bad_entry(&keys[n], &fingerprint, &why));
+            // The title leaves out what `warm-bad.txt` names, so only a crash
+            // or a hang goes there. A worker that ended with an ordinary exit
+            // code did not crash the compiler: the title makes that pipeline
+            // itself, under its own crash guard.
+            if known::ends_compiler(&why) {
+                let _ = writeln!(lock(&bad_out), "{}", known::format_bad_entry(&keys[n], &fingerprint, &why));
+            }
             lock(&state).2 += 1;
         },
     )?;
