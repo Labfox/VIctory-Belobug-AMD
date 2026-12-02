@@ -26,6 +26,9 @@ use crate::watch::PAGE;
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
+    /// Bytes of the card counted against [`by_address_budget`]'s limit for
+    /// it, given back when it goes (0: none).
+    by_address_card: u64,
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
     /// each, that what shaders wrote was put into since a refresh last looked
     /// at them ([`Shadow::take_landed`]); empty until then.
@@ -3165,6 +3168,11 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
+        // Its card bytes back to `by_address_budget`'s limit.
+        if self.by_address_card != 0 {
+            BY_ADDRESS_USED.fetch_sub(self.by_address_card, Ordering::Relaxed);
+            BY_ADDRESS_CARD_BYTES.fetch_sub(self.by_address_card, Ordering::Relaxed);
+        }
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
@@ -4030,6 +4038,7 @@ impl Shadow {
             mapped: false,
             place: None,
             place_tells: false,
+            by_address_card: 0,
             gpu_only: crate::watch::gpu_only(start as usize, (start + len) as usize),
             early_state: std::sync::atomic::AtomicI32::new(0),
         }
@@ -7055,16 +7064,22 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
 /// Shared card-memory cap and usage for [`by_address`] and [`by_address_in`].
+///
+/// What is counted is the card bytes of the copies alive: each gives its
+/// own back when it goes (`Shadow::by_address_card`). It was a running total
+/// of all ever placed, so once the limit had passed through it over a
+/// session every later copy went to the PC's memory, whatever room the card
+/// had. (After lobomfz/VIctory-xmem 7df1fdd, Bushyon.)
 fn by_address_budget(host: &crate::host::Host, len: u64) -> Option<&'static AtomicU64> {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static USED: AtomicU64 = AtomicU64::new(0);
+    const USED: &AtomicU64 = &BY_ADDRESS_USED;
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * by_address_share());
     if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-        Some(&USED)
+        Some(USED)
     } else {
         if room {
             USED.fetch_sub(len, Ordering::Relaxed);
@@ -7072,6 +7087,10 @@ fn by_address_budget(host: &crate::host::Host, len: u64) -> Option<&'static Atom
         None
     }
 }
+
+/// The card bytes of [`by_address`]'s copies alive, against
+/// [`by_address_budget`]'s limit.
+static BY_ADDRESS_USED: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let host = host()?;
@@ -7088,6 +7107,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
             None
         })
     });
+    let card_reserved = if on_card.is_some() { len } else { 0 };
     let buffer = match on_card {
         Some(buffer) => {
             BY_ADDRESS_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
@@ -7106,6 +7126,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.by_address_card = card_reserved;
     shadow.window = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
@@ -7161,6 +7182,7 @@ pub(crate) fn by_address_in(
     // SAFETY: live reserved buffer, in-bounds offset.
     let gpu = unsafe { reserved.GetGPUVirtualAddress() } + offset;
     let mut shadow = Shadow::new(reserved, data, gpu, start, len);
+    shadow.by_address_card = len;
     shadow.window = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
