@@ -123,6 +123,8 @@ pub fn report_crashes() {
     }
     // Read the switch now, not first inside a handler.
     unwind_checks_enabled();
+    #[cfg(feature = "diagnostics")]
+    watch_for_stalls();
     // SAFETY: registers handlers that only read the exception they are
     // given; the title's own filter, once it sets one, takes the place of
     // ours and calls `report_unhandled` first.
@@ -627,6 +629,12 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
+    #[cfg(feature = "diagnostics")]
+    if to_file && watchdog(at) {
+        for l in all_threads() {
+            line(l);
+        }
+    }
     if to_file {
         let said = title_output();
         eprint!("{said}");
@@ -652,6 +660,179 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
             file.display()
         );
     }
+}
+
+/// The title image the watchdog below is in.
+#[cfg(feature = "diagnostics")]
+const WATCHDOG_IMAGE: &str = "victory-image-b99f876b74d4a77f.dll";
+
+/// Whether the fault at `at` is one title's watchdog ending the process (it
+/// writes to address 0): its main loop did not check in for 30 seconds.
+#[cfg(feature = "diagnostics")]
+fn watchdog(at: usize) -> bool {
+    module_of(at).is_some_and(|m| m == format!("{WATCHDOG_IMAGE}+0x23cf683"))
+}
+
+/// What every other thread is doing, twice, a second apart: lines for the
+/// report of a hang. Each thread has its name, the CPU time it has used in
+/// the kernel and outside it, and its frames; the second time, a thread at
+/// the same frames is only said to be there still.
+#[cfg(feature = "diagnostics")]
+fn all_threads() -> Vec<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT_FULL_AMD64, GetThreadContext};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, GetThreadTimes, OpenThread,
+        ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION,
+        THREAD_SUSPEND_RESUME,
+    };
+    // SAFETY: plain queries of the calling process and thread.
+    let (process, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
+    let mut ids = Vec::new();
+    // SAFETY: a snapshot of every thread, walked with a sized entry.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return vec!["  threads: not listed".into()];
+        }
+        let mut entry = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..std::mem::zeroed()
+        };
+        let mut more = Thread32First(snapshot, &mut entry) != 0;
+        while more {
+            if entry.th32OwnerProcessID == process && entry.th32ThreadID != me {
+                ids.push(entry.th32ThreadID);
+            }
+            more = Thread32Next(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    let mut lines = Vec::new();
+    let mut before = std::collections::HashMap::new();
+    let mut frames = Vec::with_capacity(MAX_FRAMES);
+    for time in 0..2 {
+        if time == 1 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        lines.push(format!("  threads, time {time}: {}", ids.len()));
+        for &id in &ids {
+            let access = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION;
+            // SAFETY: a thread of this process.
+            let thread = unsafe { OpenThread(access, 0, id) };
+            if thread.is_null() {
+                continue;
+            }
+            let mut name = String::new();
+            let mut times: [FILETIME; 4] = Default::default();
+            let [made, ended, kernel, user] = &mut times;
+            frames.clear();
+            // SAFETY: the handle has the access each call needs. While the
+            // thread is suspended nothing here allocates or takes a lock of
+            // ours; its stack is read from its pointer to the end of that
+            // committed region alone.
+            unsafe {
+                let mut wide = std::ptr::null_mut();
+                if GetThreadDescription(thread, &mut wide) >= 0 && !wide.is_null() {
+                    let n = (0..256).take_while(|&i| *wide.add(i) != 0).count();
+                    name = String::from_utf16_lossy(std::slice::from_raw_parts(wide, n));
+                    LocalFree(wide.cast());
+                }
+                GetThreadTimes(thread, made, ended, kernel, user);
+                let mut context = Aligned16(std::mem::zeroed());
+                context.0.ContextFlags = CONTEXT_FULL_AMD64;
+                if SuspendThread(thread) != u32::MAX {
+                    if GetThreadContext(thread, &mut context.0) != 0 {
+                        let low = context.0.Rsp as usize;
+                        if let Some(region) = readable_region(low) {
+                            let high = region.BaseAddress as usize + region.RegionSize;
+                            unwind_into(context.0, low, high, &mut frames, unwind_checks_enabled());
+                        }
+                    }
+                    ResumeThread(thread);
+                }
+                CloseHandle(thread);
+            }
+            let seconds = |t: &FILETIME| {
+                (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) as f64 / 1e7
+            };
+            let head = format!(
+                "  thread {id} \"{name}\": {:.2} s kernel, {:.2} s user",
+                seconds(kernel),
+                seconds(user)
+            );
+            if before.get(&id) == Some(&frames) {
+                lines.push(format!("{head}; there still"));
+                continue;
+            }
+            lines.push(head);
+            for (i, &pc) in frames.iter().enumerate() {
+                lines.push(format!("    #{i:<2} {}", locate(pc as usize)));
+            }
+            before.insert(id, frames.clone());
+        }
+    }
+    lines
+}
+
+/// `VICTORY_STALL_DUMP=<seconds>`: when that title's main loop has not
+/// checked in with its watchdog for so long, prints what every thread is
+/// doing ([`all_threads`]), once, and again 10 seconds later if it still
+/// has not.
+#[cfg(feature = "diagnostics")]
+fn watch_for_stalls() {
+    let Some(after) = std::env::var("VICTORY_STALL_DUMP")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&s| s > 0)
+    else {
+        return;
+    };
+    /// Where in that image the time of the main loop's last check-in is.
+    const CHECKED_IN: usize = 0x71b_6338;
+    std::thread::spawn(move || {
+        eprintln!("VIctory: watching the main loop's check-ins (dump after {after} s without one)");
+        let (mut last, mut quiet, mut seen) = (0u64, 0u32, false);
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let image = crate::threads::bases()
+                .into_iter()
+                .find(|&b| module_of(b).is_some_and(|m| m == format!("{WATCHDOG_IMAGE}+0x0")));
+            let mut at = [0; 8];
+            if !image.is_some_and(|b| read_memory(b + CHECKED_IN, &mut at)) {
+                if seen {
+                    eprintln!("VIctory: the main loop's check-in is not readable (image {image:x?})");
+                    seen = false;
+                }
+                continue;
+            }
+            let at = u64::from_le_bytes(at);
+            if !seen {
+                eprintln!("VIctory: the main loop's check-in is at {:#x}, now {at:#x}", image.unwrap_or(0) + CHECKED_IN);
+                seen = true;
+            }
+            if at != last {
+                if quiet >= 3 {
+                    eprintln!("VIctory: the main loop checked in again after {quiet} s");
+                }
+                (last, quiet) = (at, 0);
+                continue;
+            }
+            if at == 0 {
+                continue;
+            }
+            quiet += 1;
+            if quiet == after || quiet == after + 10 {
+                eprintln!("VIctory: the main loop has not checked in for {quiet} s");
+                for line in all_threads() {
+                    eprintln!("{line}");
+                }
+            }
+        }
+    });
 }
 
 /// Return addresses of the faulting thread's frames, from the faulting

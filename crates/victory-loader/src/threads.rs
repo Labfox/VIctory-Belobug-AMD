@@ -30,6 +30,12 @@ fn images() -> std::sync::MutexGuard<'static, Vec<Mapped>> {
     IMAGES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Where the title images now loaded start.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn bases() -> Vec<usize> {
+    images().iter().map(|m| m.image.base()).collect()
+}
+
 pub(crate) fn mapped(image: &LoadedImage) {
     // SAFETY: reads our own static, so the linker keeps it (and its section).
     unsafe { std::ptr::from_ref(&ON_THREAD).read_volatile() };
