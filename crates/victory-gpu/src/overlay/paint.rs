@@ -117,11 +117,6 @@ fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
     code.ok_or_else(windows::core::Error::empty)
 }
 
-fn bytes(blob: &ID3DBlob) -> &[u8] {
-    // SAFETY: the blob's own bytes, alive as long as it is.
-    unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) }
-}
-
 /// Whether a target of this format holds linear light (egui's colours are
 /// sRGB-encoded).
 fn linear(format: DXGI_FORMAT) -> bool {
@@ -142,9 +137,10 @@ impl Painter {
     pub(crate) fn new(device: &ID3D12Device) -> windows::core::Result<Painter> {
         let vs = compile(s!("vs"), s!("vs_5_1"))?;
         let ps = compile(s!("ps"), s!("ps_5_1"))?;
+        // As the shader's `RS`, made here: Wine's compiler embeds none.
+        let root = crate::rootsig::of_source(device, SOURCE, "overlay")?;
         // SAFETY: plain creations from valid descriptions.
         unsafe {
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes(&vs))?;
             let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                 NumDescriptors: VIEWS,

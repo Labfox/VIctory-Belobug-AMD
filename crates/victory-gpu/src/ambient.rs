@@ -532,12 +532,14 @@ fn lights_level() -> f32 {
     if matches!(set(), Set::Estimate(_)) { crate::live::AMBIENT_LIGHTS.get().max(0.0) } else { 0.0 }
 }
 
+/// (Never under Wine: the march is made empty there, `march_laser`.)
 fn laser_depth_on() -> bool {
-    crate::live::LASER_DEPTH.get()
+    crate::live::LASER_DEPTH.get() && !crate::host::under_wine()
 }
 
+/// (Never under Wine, as [`laser_depth_on`].)
 fn particle_depth_on() -> bool {
-    crate::live::PARTICLE_DEPTH.get()
+    crate::live::PARTICLE_DEPTH.get() && !crate::host::under_wine()
 }
 
 /// Default upper-bound multiple for the alpha light froxels when
@@ -832,7 +834,9 @@ RWStructuredBuffer<float4> points : register(u2);
 // For the light probe (`crate::lightprobe`): sampled pixels, and the sums of
 // what the title's resolve left, what was found and what was written (bytes
 // 0 to 15); the title's own light (TALLY, TITLE_AT).
-RWByteAddressBuffer stats : register(u3);
+// In words: Wine's compiler has no `Load` or `Interlocked*` on a
+// `RWByteAddressBuffer` (a root view: the same bytes).
+RWStructuredBuffer<uint> stats : register(u3);
 // A point: the share of its surroundings that is sky (cells at the far
 // plane), a mean and a direction.
 RWStructuredBuffer<float4> sky : register(u4);
@@ -849,7 +853,7 @@ float energy(float3 c) {
 // the surfaces seen (0 indoors, where it leaves black; out of doors the
 // sky's light, whichever way the camera looks).
 float title_light() {
-    return asfloat(stats.Load(TITLE_AT));
+    return asfloat(stats[(TITLE_AT) / 4u]);
 }
 
 // Out of doors, as a share: the title's own light is a fair part of the
@@ -872,7 +876,7 @@ float outdoors() {
 // kept the sky in its reflections (glowing blue eyes). 1 when the probe was
 // not read (the test off, or no probe found in the resolve's table).
 float sky_lit_of(float t) {
-    float4 sky_probe = asfloat(stats.Load4(PROBE_AT));
+    float4 sky_probe = asfloat(uint4(stats[(PROBE_AT) / 4u], stats[(PROBE_AT) / 4u + 1u], stats[(PROBE_AT) / 4u + 2u], stats[(PROBE_AT) / 4u + 3u]));
     if (sky_probe.w <= 0.0) return 1.0;
     return smoothstep(LIT_FROM, LIT_TO, t / max(energy(sky_probe.rgb), 1e-6));
 }
@@ -1055,7 +1059,7 @@ void mean(uint3 gtid : SV_GroupThreadID) {
     // The cells as they are now, brighter than the slow mean, are scaled
     // down to it (`gather`): the light rises as the slow mean does, and
     // falls at once.
-    stats.Store(SCALE_AT, asuint(robust ? min(1.0, max(dot(slow, LUMA), 1e-9) / a) : 1.0));
+    stats[(SCALE_AT) / 4u] = (asuint(robust ? min(1.0, max(dot(slow, LUMA), 1e-9) / a) : 1.0));
 }
 #endif
 
@@ -1124,7 +1128,7 @@ void gather(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (!valid) return;
     // Scaled to the slow mean while the light rises (`mean`; 0: not yet
     // written).
-    float scale = asfloat(stats.Load(SCALE_AT));
+    float scale = asfloat(stats[(SCALE_AT) / 4u]);
     scale = scale > 0.0 && scale <= 1.0 ? scale : 1.0;
     whole = max(whole, 1e-6);
     toward /= whole;
@@ -1183,7 +1187,7 @@ void tally(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint cnt = gs_tbins[gi];
         if (cnt > 0u) {
             uint ignored;
-            stats.InterlockedAdd(TALLY + 4u * gi, cnt, ignored);
+            InterlockedAdd(stats[(TALLY + 4u * gi) / 4u], cnt, ignored);
         }
     }
 }
@@ -1193,13 +1197,13 @@ void typical() {
     uint bins[BINS];
     uint all = 0;
     for (uint i = 0; i < BINS; i++) {
-        bins[i] = stats.Load(TALLY + 4 * i);
+        bins[i] = stats[(TALLY + 4 * i) / 4u];
         all += bins[i];
     }
     // (Fewer than 64 places: the view is sky, or nothing is known.)
     float t = all >= 64 ? quantile(bins, 0.5) : 0.0;
-    stats.Store2(TITLE_AT, uint2(asuint(t), all));
-    for (uint k = 0; k < BINS; k++) stats.Store(TALLY + 4 * k, 0);
+    { uint2 stored_1 = (uint2(asuint(t), all)); stats[(TITLE_AT) / 4u] = stored_1.x; stats[(TITLE_AT) / 4u + 1u] = stored_1.y; };
+    for (uint k = 0; k < BINS; k++) stats[(TALLY + 4 * k) / 4u] = (0);
 }
 #endif
 
@@ -1402,10 +1406,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
     if (is_probe) {
         uint ignored;
-        stats.InterlockedAdd(0, 1, ignored);
-        stats.InterlockedAdd(4, uint(min(left, 1000.0) * 256.0), ignored);
-        stats.InterlockedAdd(8, uint(min(dot(found, LUMA), 1000.0) * 256.0), ignored);
-        stats.InterlockedAdd(12, uint(min(dot(written, LUMA), 1000.0) * 256.0), ignored);
+        InterlockedAdd(stats[(0) / 4u], 1, ignored);
+        InterlockedAdd(stats[(4) / 4u], uint(min(left, 1000.0) * 256.0), ignored);
+        InterlockedAdd(stats[(8) / 4u], uint(min(dot(found, LUMA), 1000.0) * 256.0), ignored);
+        InterlockedAdd(stats[(12) / 4u], uint(min(dot(written, LUMA), 1000.0) * 256.0), ignored);
     }
 }
 #endif
@@ -1627,7 +1631,7 @@ void sky_share(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi :
                 GroupMemoryBarrierWithGroupSync();
             }
             if (gi == 0u) {
-                stats.Store4(PROBE_AT, asuint(float4(gs_psum[0] / PROBE_N, 1.0)));
+                { uint4 stored_2 = (asuint(float4(gs_psum[0] / PROBE_N, 1.0))); stats[(PROBE_AT) / 4u] = stored_2.x; stats[(PROBE_AT) / 4u + 1u] = stored_2.y; stats[(PROBE_AT) / 4u + 2u] = stored_2.z; stats[(PROBE_AT) / 4u + 3u] = stored_2.w; };
             }
         }
     }
@@ -1640,7 +1644,7 @@ void sky_share(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi :
 void sample_probe(uint3 gtid : SV_GroupThreadID) {
     uint tid = gtid.x;
     if (fresh <= 0.0) {
-        if (tid == 0u) stats.Store4(PROBE_AT, asuint(float4(0, 0, 0, 0)));
+        if (tid == 0u) { uint4 stored_3 = (asuint(float4(0, 0, 0, 0))); stats[(PROBE_AT) / 4u] = stored_3.x; stats[(PROBE_AT) / 4u + 1u] = stored_3.y; stats[(PROBE_AT) / 4u + 2u] = stored_3.z; stats[(PROBE_AT) / 4u + 3u] = stored_3.w; };
         return;
     }
     if (tid < BINS) gs_pbins[tid] = 0u;
@@ -1673,7 +1677,7 @@ void sample_probe(uint3 gtid : SV_GroupThreadID) {
         GroupMemoryBarrierWithGroupSync();
     }
     if (tid == 0u) {
-        stats.Store4(PROBE_AT, asuint(float4(gs_psum[0] / PROBE_N, 1.0)));
+        { uint4 stored_4 = (asuint(float4(gs_psum[0] / PROBE_N, 1.0))); stats[(PROBE_AT) / 4u] = stored_4.x; stats[(PROBE_AT) / 4u + 1u] = stored_4.y; stats[(PROBE_AT) / 4u + 2u] = stored_4.z; stats[(PROBE_AT) / 4u + 3u] = stored_4.w; };
     }
 }
 #endif
@@ -1842,9 +1846,11 @@ cbuffer Set : register(b0) {
 };
 RWStructuredBuffer<float4> cells : register(u1);
 RWStructuredBuffer<float4> points : register(u2);
-RWByteAddressBuffer stats : register(u3);
+// In words: Wine's compiler has no `Load` or `Interlocked*` on a
+// `RWByteAddressBuffer` (a root view: the same bytes).
+RWStructuredBuffer<uint> stats : register(u3);
 RWStructuredBuffer<float4> sky : register(u4);
-RWByteAddressBuffer extra : register(u5);
+RWStructuredBuffer<uint> extra : register(u5);
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 
 float energy(float3 c) {
@@ -1860,7 +1866,7 @@ bool garbage(float3 c) {
     return c.g < 0.1 * lo && lo > 0.35 * hi && hi > 0.15;
 }
 
-float title_light() { return asfloat(stats.Load(TITLE_AT)); }
+float title_light() { return asfloat(stats[(TITLE_AT) / 4u]); }
 
 float outdoors_of(float t) {
     float shown = max(dot(cells[CELLS].rgb, LUMA), 1e-6);
@@ -1868,7 +1874,7 @@ float outdoors_of(float t) {
 }
 
 float sky_lit_of(float t) {
-    float4 sky_probe = asfloat(stats.Load4(PROBE_AT));
+    float4 sky_probe = asfloat(uint4(stats[(PROBE_AT) / 4u], stats[(PROBE_AT) / 4u + 1u], stats[(PROBE_AT) / 4u + 2u], stats[(PROBE_AT) / 4u + 3u]));
     if (sky_probe.w <= 0.0) return 1.0;
     return smoothstep(LIT_FROM, LIT_TO, t / max(energy(sky_probe.rgb), 1e-6));
 }
@@ -1946,11 +1952,11 @@ CamFrame decode_view288(ByteAddressBuffer view_buf) {
 
 CamFrame load_cam() {
     CamFrame cf;
-    float4 a = asfloat(extra.Load4(0));
-    float4 b = asfloat(extra.Load4(16));
-    float4 c = asfloat(extra.Load4(32));
-    float4 d = asfloat(extra.Load4(48));
-    uint4 m = extra.Load4(64);
+    float4 a = asfloat(uint4(extra[(0) / 4u], extra[(0) / 4u + 1u], extra[(0) / 4u + 2u], extra[(0) / 4u + 3u]));
+    float4 b = asfloat(uint4(extra[(16) / 4u], extra[(16) / 4u + 1u], extra[(16) / 4u + 2u], extra[(16) / 4u + 3u]));
+    float4 c = asfloat(uint4(extra[(32) / 4u], extra[(32) / 4u + 1u], extra[(32) / 4u + 2u], extra[(32) / 4u + 3u]));
+    float4 d = asfloat(uint4(extra[(48) / 4u], extra[(48) / 4u + 1u], extra[(48) / 4u + 2u], extra[(48) / 4u + 3u]));
+    uint4 m = uint4(extra[(64) / 4u], extra[(64) / 4u + 1u], extra[(64) / 4u + 2u], extra[(64) / 4u + 3u]);
     cf.pos = a.xyz; cf.near_z = a.w;
     cf.right = b.xyz; cf.tan_x = b.w;
     cf.up = c.xyz; cf.tan_y = c.w;
@@ -1973,7 +1979,7 @@ float2 view_to_uv(CamFrame cf, float3 vp) {
 
 float cached_z_at(int2 p) {
     int2 q = clamp(p, int2(0, 0), int2(CACHED_W - 1, CACHED_H - 1));
-    return asfloat(extra.Load(EXTRA_DEPTH + uint(q.y * CACHED_W + q.x) * 4u));
+    return asfloat(extra[(EXTRA_DEPTH + uint(q.y * CACHED_W + q.x) * 4u) / 4u]);
 }
 
 float3 cached_pos_vs(CamFrame cf, int2 p) {
@@ -2075,7 +2081,7 @@ void tally_raw(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint cnt = gs_rbins[gi];
         if (cnt > 0u) {
             uint ignored;
-            stats.InterlockedAdd(TALLY + 4u * gi, cnt, ignored);
+            InterlockedAdd(stats[(TALLY + 4u * gi) / 4u], cnt, ignored);
         }
     }
 }
@@ -2368,12 +2374,12 @@ void gather_lights(uint3 gtid : SV_GroupThreadID) {
 
     uint total = min(gs_count, MAX_LIGHTS);
     if (tid == 0u) {
-        extra.Store(76u, total);
+        extra[(76u) / 4u] = (total);
     }
     if (tid < total) {
         uint off = EXTRA_LIGHTS + tid * 32u;
-        extra.Store4(off, asuint(gs_pos[tid]));
-        extra.Store4(off + 16u, asuint(gs_col[tid]));
+        { uint4 stored_5 = (asuint(gs_pos[tid])); extra[(off) / 4u] = stored_5.x; extra[(off) / 4u + 1u] = stored_5.y; extra[(off) / 4u + 2u] = stored_5.z; extra[(off) / 4u + 3u] = stored_5.w; };
+        { uint4 stored_6 = (asuint(gs_col[tid])); extra[(off + 16u) / 4u] = stored_6.x; extra[(off + 16u) / 4u + 1u] = stored_6.y; extra[(off + 16u) / 4u + 2u] = stored_6.z; extra[(off + 16u) / 4u + 3u] = stored_6.w; };
     }
 }
 #endif
@@ -2389,15 +2395,15 @@ groupshared float4 gs_alc[MAX_LIGHTS];
 [numthreads(8, 8, 1)]
 void add_lights(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi == 0u) {
-        gs_nlights = level > 0.0 ? min(extra.Load(76u), MAX_LIGHTS) : 0u;
+        gs_nlights = level > 0.0 ? min(extra[(76u) / 4u], MAX_LIGHTS) : 0u;
     }
     GroupMemoryBarrierWithGroupSync();
     uint n = gs_nlights;
     if (n == 0u) return;
     if (gi < n) {
         uint off = EXTRA_LIGHTS + gi * 32u;
-        gs_alp[gi] = asfloat(extra.Load4(off));
-        gs_alc[gi] = asfloat(extra.Load4(off + 16u));
+        gs_alp[gi] = asfloat(uint4(extra[(off) / 4u], extra[(off) / 4u + 1u], extra[(off) / 4u + 2u], extra[(off) / 4u + 3u]));
+        gs_alc[gi] = asfloat(uint4(extra[(off + 16u) / 4u], extra[(off + 16u) / 4u + 1u], extra[(off + 16u) / 4u + 2u], extra[(off + 16u) / 4u + 3u]));
     }
     GroupMemoryBarrierWithGroupSync();
     if (at.x >= PX || at.y >= PY) return;
@@ -2458,21 +2464,26 @@ void cache_depth(uint3 at : SV_DispatchThreadID) {
     if (at.x >= CACHED_W || at.y >= CACHED_H) return;
     if (at.x == 0u && at.y == 0u) {
         CamFrame cf = decode_view288(view_buf);
-        extra.Store4(0u, asuint(float4(cf.pos, cf.near_z)));
-        extra.Store4(16u, asuint(float4(cf.right, cf.tan_x)));
-        extra.Store4(32u, asuint(float4(cf.up, cf.tan_y)));
-        extra.Store4(48u, asuint(float4(cf.forward, cf.far_z)));
-        extra.Store3(64u, uint3(CACHED_W, CACHED_H, cf.valid ? 1u : 0u));
+        { uint4 stored_7 = (asuint(float4(cf.pos, cf.near_z))); extra[(0u) / 4u] = stored_7.x; extra[(0u) / 4u + 1u] = stored_7.y; extra[(0u) / 4u + 2u] = stored_7.z; extra[(0u) / 4u + 3u] = stored_7.w; };
+        { uint4 stored_8 = (asuint(float4(cf.right, cf.tan_x))); extra[(16u) / 4u] = stored_8.x; extra[(16u) / 4u + 1u] = stored_8.y; extra[(16u) / 4u + 2u] = stored_8.z; extra[(16u) / 4u + 3u] = stored_8.w; };
+        { uint4 stored_9 = (asuint(float4(cf.up, cf.tan_y))); extra[(32u) / 4u] = stored_9.x; extra[(32u) / 4u + 1u] = stored_9.y; extra[(32u) / 4u + 2u] = stored_9.z; extra[(32u) / 4u + 3u] = stored_9.w; };
+        { uint4 stored_10 = (asuint(float4(cf.forward, cf.far_z))); extra[(48u) / 4u] = stored_10.x; extra[(48u) / 4u + 1u] = stored_10.y; extra[(48u) / 4u + 2u] = stored_10.z; extra[(48u) / 4u + 3u] = stored_10.w; };
+        { uint3 stored_11 = (uint3(CACHED_W, CACHED_H, cf.valid ? 1u : 0u)); extra[(64u) / 4u] = stored_11.x; extra[(64u) / 4u + 1u] = stored_11.y; extra[(64u) / 4u + 2u] = stored_11.z; };
     }
     float2 size = float2(width, height);
     int2 p = int2((float2(at.xy) + 0.5) * size / float2(CACHED_W, CACHED_H));
     float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
     float z = min(near / max(d, 1e-7), 1000.0);
-    extra.Store(EXTRA_DEPTH + (at.y * CACHED_W + at.x) * 4u, asuint(z));
+    extra[(EXTRA_DEPTH + (at.y * CACHED_W + at.x) * 4u) / 4u] = (asuint(z));
 }
 #endif
 
-#ifdef LASER
+#if defined(LASER) && defined(WINE)
+// Under Wine: its compiler has no `Load` on the title's `RWByteAddressBuffer`
+// (`laser_out`), so the march is not made there (`Role::Laser` is not run).
+[numthreads(32, 1, 1)]
+void march_laser(uint3 at : SV_DispatchThreadID) {}
+#elif defined(LASER)
 // Rank 9a: screen-space depth march for CS_LaserLightShadowRaytracing so laser
 // sights stop at walls and obstacles instead of passing through geometry.
 ByteAddressBuffer laser_list : register(t0);
@@ -2559,7 +2570,11 @@ void march_laser(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#ifdef PARTICLE
+#if defined(PARTICLE) && defined(WINE)
+// Under Wine: as `march_laser` (`particle_state` is read).
+[numthreads(64, 1, 1)]
+void collide_particles(uint3 at : SV_DispatchThreadID) {}
+#elif defined(PARTICLE)
 // Rank 9b: depth-buffer collision stand-in for CS_CollisionRaytraced so sparks
 // and debris bounce off floors and walls using the cached 640x360 scene depth.
 Buffer<uint> particle_counts : register(t0);
@@ -2675,18 +2690,22 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-/// The root signature of the passes and those of `parts` (the part's
-/// definition and entry point), compiled from `source`.
+/// The root signature of the passes (the source's `#define <rs>` string)
+/// and those of `parts` (the part's definition and entry point), compiled
+/// from `source`. The root signature is made here, not taken from the
+/// shader: Wine's compiler embeds none. Under Wine `WINE` is defined too.
 fn pipelines_from<const N: usize>(
     device: &ID3D12Device,
     source: &str,
+    rs: &str,
     parts: [(&str, windows::core::PCSTR); N],
 ) -> windows::core::Result<(ID3D12RootSignature, [ID3D12PipelineState; N])> {
-    let mut root: Option<ID3D12RootSignature> = None;
+    let root = Some(crate::rootsig::of_define(device, source, rs, "indirect light stand-in")?);
+    let wine = if crate::host::under_wine() { "#define WINE\n" } else { "" };
     let mut made = Vec::with_capacity(N);
     for (part, entry) in parts {
-        let code = crate::host::compile(&format!("#define {part}\n{source}"), entry, s!("cs_5_1"))?;
-        // SAFETY: the root signature is inside the shader; plain creations.
+        let code = crate::host::compile(&format!("{wine}#define {part}\n{source}"), entry, s!("cs_5_1"))?;
+        // SAFETY: plain creations.
         unsafe {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
@@ -2705,7 +2724,7 @@ fn pipelines<const N: usize>(
     device: &ID3D12Device,
     parts: [(&str, windows::core::PCSTR); N],
 ) -> windows::core::Result<(ID3D12RootSignature, [ID3D12PipelineState; N])> {
-    pipelines_from(device, SOURCE, parts)
+    pipelines_from(device, SOURCE, "RS", parts)
 }
 
 /// The reflections' passes alone (for the frame replayer's `--reflect`):
@@ -2820,7 +2839,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let (
         ext_root,
         [raymiss, tally_raw, secondary_u32, secondary_f32, secondary_f16, lights, add_lights, cache_depth, laser, particle],
-    ) = pipelines_from(device, SOURCE_EXT, [
+    ) = pipelines_from(device, SOURCE_EXT, "RS_EXT", [
         ("RAYMISS", s!("bound_raymiss")),
         ("TALLY_RAW", s!("tally_raw")),
         ("SECONDARY_U32", s!("secondary_u32")),
