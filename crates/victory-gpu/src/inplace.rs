@@ -801,6 +801,20 @@ pub(crate) fn cover(at: usize, len: usize) -> Cover {
     cover_in(&views().views, at, len)
 }
 
+/// The section and offset of each 64 KiB page of `[at, end)` (both 64 KiB
+/// aligned), in address order, if the title's views show all of it.
+pub(crate) fn pages_in(at: usize, end: usize) -> Option<Vec<(usize, u64)>> {
+    let v = views();
+    (at..end)
+        .step_by(K64)
+        .map(|page| {
+            let (&base, &(bytes, section, offset)) = v.views.range(..=page).next_back()?;
+            let within = page - base;
+            (within < bytes && within.is_multiple_of(K64)).then(|| (section, offset + within as u64))
+        })
+        .collect()
+}
+
 /// The whole stretch of views around `[at, at + len)` that follow one
 /// another in memory and in one section alike, if the range is one run of a
 /// section ([`Cover::Run`]): its first address, its bytes, the section and
