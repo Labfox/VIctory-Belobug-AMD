@@ -572,6 +572,15 @@ fn legacy_mul(a: f32, b: f32) -> f32 {
     if a == 0.0 || b == 0.0 { 0.0 } else { a * b }
 }
 
+/// `v_fma_legacy_f32`, as RDNA 2 runs `v_mad_legacy_f32` and
+/// `v_mac_legacy_f32`: sources flushed, `+0 + c` where a factor is a zero,
+/// else one rounding.
+fn legacy_fma(a: f32, b: f32, c: f32) -> f32 {
+    let flush = |x: f32| if x.is_subnormal() { x * 0.0 } else { x };
+    let (a, b, c) = (flush(a), flush(b), flush(c));
+    if a == 0.0 || b == 0.0 { 0.0 + c } else { a.mul_add(b, c) }
+}
+
 // ---- f16 ----
 
 fn h2f(h: u16) -> f64 {
@@ -859,7 +868,7 @@ fn f3(op: F3, a: f32, b: f32, c: f32, z: Ftz) -> Vec<f32> {
     let unfused = |p: f32| fl(flush(p.to_bits(), z.results)) + c;
     match op {
         F3::Fma | F3::Mad => vec![a.mul_add(b, c), unfused(a * b)],
-        F3::MadLegacy => vec![unfused(legacy_mul(a, b))],
+        F3::MadLegacy => vec![legacy_fma(a, b, c)],
         F3::Max3 => vec![rmax(rmax(a, b), c)],
         F3::Min3 => vec![rmin(rmin(a, b), c)],
         F3::Med3 => vec![rmed3(a, b, c)],
@@ -1124,9 +1133,11 @@ fn cases() -> Vec<Case> {
                     fin(x[1], 1, &mods, z),
                     fin(x[3], 2, &none, z),
                 );
-                let product = if legacy { legacy_mul(p, q) } else { p * q };
-                let unfused = fl(flush(product.to_bits(), z.results)) + acc;
-                let mut rs = vec![unfused];
+                let mut rs = if legacy {
+                    vec![legacy_fma(p, q, acc)]
+                } else {
+                    vec![fl(flush((p * q).to_bits(), z.results)) + acc]
+                };
                 if fused || !legacy {
                     rs.push(p.mul_add(q, acc));
                 }
