@@ -526,6 +526,90 @@ fn big_blocks() -> String {
     if text.is_empty() { "none".into() } else { text.join(", ") }
 }
 
+/// Our own blocks of a megabyte and more alive now, with where each was
+/// made: the block's address (0: the place is free), its bytes, and the
+/// return addresses of the calls that made it.
+struct Made {
+    at: std::sync::atomic::AtomicUsize,
+    bytes: AtomicU64,
+    calls: [std::sync::atomic::AtomicUsize; CALLS],
+}
+
+const CALLS: usize = 14;
+const LARGE: usize = 1 << 20;
+
+static MADE: [Made; 512] = [const {
+    Made {
+        at: std::sync::atomic::AtomicUsize::new(0),
+        bytes: AtomicU64::new(0),
+        calls: [const { std::sync::atomic::AtomicUsize::new(0) }; CALLS],
+    }
+}; 512];
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn RtlCaptureStackBackTrace(skip: u32, count: u32, trace: *mut *mut std::ffi::c_void, hash: *mut u32) -> u16;
+}
+
+/// A block of [`LARGE`] bytes or more was made at `at`, or released there.
+/// (Allocates nothing: it runs inside the allocator.)
+fn large(at: *mut u8, size: usize, made: bool) {
+    if size < LARGE {
+        return;
+    }
+    if !made {
+        if let Some(place) = MADE.iter().find(|m| m.at.load(Relaxed) == at as usize) {
+            place.at.store(0, Relaxed);
+        }
+        return;
+    }
+    let Some(place) = MADE.iter().find(|m| m.at.compare_exchange(0, at as usize, Relaxed, Relaxed).is_ok()) else {
+        return;
+    };
+    let mut calls = [std::ptr::null_mut(); CALLS];
+    #[cfg(windows)]
+    // SAFETY: an array of the length told.
+    unsafe {
+        RtlCaptureStackBackTrace(2, CALLS as u32, calls.as_mut_ptr(), std::ptr::null_mut())
+    };
+    place.bytes.store(size as u64, Relaxed);
+    for (to, from) in place.calls.iter().zip(calls) {
+        to.store(from as usize, Relaxed);
+    }
+}
+
+/// The large blocks alive, those made by the same calls as one, largest
+/// first: a line each, with the calls as offsets into the program (for
+/// `llvm-symbolizer --obj=victory.exe --relative-address`).
+#[cfg(windows)]
+fn log_large() {
+    // SAFETY: the program's own module.
+    let base = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) } as usize;
+    let mut by_calls: std::collections::HashMap<[usize; CALLS], (u64, u32)> = Default::default();
+    for place in &MADE {
+        if place.at.load(Relaxed) == 0 {
+            continue;
+        }
+        let calls = std::array::from_fn(|i| place.calls[i].load(Relaxed));
+        let sum = by_calls.entry(calls).or_default();
+        sum.0 += place.bytes.load(Relaxed);
+        sum.1 += 1;
+    }
+    let mut all: Vec<_> = by_calls.into_iter().collect();
+    all.sort_unstable_by_key(|(_, sum)| std::cmp::Reverse(sum.0));
+    let total: u64 = all.iter().map(|(_, sum)| sum.0).sum();
+    tracing::info!("large blocks of ours: {:.0} MB from {} places", total as f64 / (1 << 20) as f64, all.len());
+    for (calls, (bytes, blocks)) in all.into_iter().take(24) {
+        let calls: Vec<String> = calls
+            .iter()
+            .filter(|&&c| c > base && c - base < 1 << 28)
+            .map(|&c| format!("{:#x}", c - base))
+            .collect();
+        tracing::info!("large blocks of ours: {:.1} MB in {blocks} made by {}", bytes as f64 / (1 << 20) as f64, calls.join(" "));
+    }
+}
+
 /// The system's allocator with every block counted in [`OWN`] (two atomic
 /// additions per allocation and per release: diagnostics builds only).
 struct Counting;
@@ -544,6 +628,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
+            large(at, layout.size(), true);
         }
         at
     }
@@ -558,6 +643,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
+            large(at, layout.size(), true);
         }
         at
     }
@@ -565,6 +651,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn dealloc(&self, at: *mut u8, layout: std::alloc::Layout) {
         own(layout.size(), false);
         big(at, layout.size(), false);
+        large(at, layout.size(), false);
         // SAFETY: the caller's contract, passed on.
         unsafe { crate::bigalloc::dealloc(at, layout) };
     }
@@ -580,6 +667,8 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
             own_realloc(layout.size(), size);
             big(at, layout.size(), false);
             big(moved, size, true);
+            large(at, layout.size(), false);
+            large(moved, size, true);
         }
         moved
     }
@@ -1053,6 +1142,14 @@ fn log_memory() {
         });
         if walk.is_err() {
             WALKING.store(false, Relaxed);
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Once a minute or so: 25 lines each time.
+        static TIMES: AtomicU64 = AtomicU64::new(0);
+        if TIMES.fetch_add(1, Relaxed) % 6 == 5 {
+            log_large();
         }
     }
     let kept = crate::pipeline::kept();
