@@ -5475,6 +5475,45 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, either, plain, fused)
     }
 
+    /// `VICTORY_NAN_SCRUB` (on unless `0`): a float a pixel program exports
+    /// to a colour target (`target`) with every NaN made 0 and an infinity
+    /// ±65504, so one bad pixel does not stay in a history the title blends
+    /// into each frame (black blobs that TAA and blur spread); a float a store
+    /// writes to a typed image or buffer with only the NaN the GPU makes
+    /// (0x7FC00000, either sign) made 0, as such a store may carry an
+    /// integer's bits, and its infinities kept: the water's volumetrics store
+    /// an infinity for "no surface along this ray", which held at 65504 made
+    /// a black disc of the sun over water. After lobomfz/VIctory-xmem
+    /// (`VICTORY_NAN_GUARD`, 109cdb56f) and ProjectLeonida/mandy
+    /// (`NAN_SCRUB`, `NAN_SCRUB_STORE_INF`, b8bd37111; voidopcode/vilocity
+    /// 767369a), GPL-3.0.
+    fn nan_scrub(&mut self, f: V, target: bool) -> V {
+        if !super::nan_scrub() {
+            return f;
+        }
+        let c = self.cur;
+        let bits = self.as_int(f);
+        let mag = self.s.m.i32(0x7FFF_FFFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mag);
+        let inf_bits = self.s.m.i32(0x7F80_0000);
+        let zero = self.s.m.i32(0);
+        if !target {
+            let quiet = self.s.m.i32(0x7FC0_0000);
+            let nan = self.s.m.cmp(c, pred::EQ, abs, quiet);
+            let r = self.s.m.select(c, nan, zero, bits);
+            return self.as_float(r);
+        }
+        let nan = self.s.m.cmp(c, pred::IUGT, abs, inf_bits);
+        let inf = self.s.m.cmp(c, pred::EQ, abs, inf_bits);
+        let sign_bit = self.s.m.i32(0x8000_0000);
+        let sign = self.s.m.bin(c, Bin::And, bits, sign_bit);
+        let big = self.s.m.i32(65504f32.to_bits());
+        let big = self.s.m.bin(c, Bin::Or, sign, big);
+        let r = self.s.m.select(c, inf, big, bits);
+        let r = self.s.m.select(c, nan, zero, r);
+        self.as_float(r)
+    }
+
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
@@ -10664,6 +10703,7 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
+            let vals: Vec<V> = vals.into_iter().map(|v| self.nan_scrub(v, false)).collect();
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
@@ -11623,7 +11663,8 @@ impl<'a> Lower<'a> {
                 args.push(self.handle(site, src, false, (10 | u, 0x409))?);
                 args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                 for x in vals {
-                    args.push(self.as_float(x));
+                    let f = self.as_float(x);
+                    args.push(self.nan_scrub(f, false));
                 }
                 (69, "bufferStore.f32")
             } else {
@@ -12030,8 +12071,11 @@ impl<'a> Lower<'a> {
                 self.mesh_out_store(at, x);
                 continue;
             }
+            let pixel = self.s.pixel;
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
+            // A colour target of a pixel program ([`Lower::nan_scrub`]).
+            let target = !mesh && pixel && el.kind == 16 && el.comp == 9;
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
@@ -12043,6 +12087,7 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
+            let x = if target { self.nan_scrub(x, true) } else { x };
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),

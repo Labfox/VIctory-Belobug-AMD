@@ -128,6 +128,7 @@ fn build() -> [u8; 32] {
             "VICTORY_CUBE_ARRAYS",
             "VICTORY_F32_DENORM",
             "VICTORY_LDS_BOUNDS",
+            "VICTORY_NAN_SCRUB",
             "VICTORY_LDS_BOUNDS_EXEMPT",
         ] {
             bytes.extend_from_slice(name.as_bytes());

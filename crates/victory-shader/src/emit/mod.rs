@@ -282,6 +282,13 @@ fn zero_mip_loads() -> bool {
     ZERO_MIP_LOADS.get()
 }
 
+/// Whether NaN is made 0 in colour exports and typed stores
+/// (`VICTORY_NAN_SCRUB`, on unless `0`): see `Lower::nan_scrub`.
+pub fn nan_scrub() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_none_or(|v| v != "0"))
+}
+
 /// Whether a console program's LDS operations are bounded by its own
 /// allocation (`Shader::program_lds_dwords`): outside it a read gives 0 and
 /// a write or atomic is dropped, as on the console, so none reaches the
