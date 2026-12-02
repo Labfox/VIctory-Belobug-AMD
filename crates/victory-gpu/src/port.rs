@@ -106,6 +106,9 @@ struct Region {
     heap: ID3D12Heap,
 }
 
+/// The section and offset of each 64 KiB page a region was opened over.
+type Pages = Vec<(usize, u64)>;
+
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Region {}
 
@@ -118,7 +121,8 @@ static BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Since the start: regions opened, their bytes; title buffers and windows
 /// placed; refused because the memory is not one stretch of a section,
 /// not committed, refused by the host; regions forgotten because the title
-/// mapped other pages there. Then, since the last line: fills read out of
+/// mapped other pages there; regions dropped for being mapped anew while
+/// they were opened. Then, since the last line: fills read out of
 /// ported memory on the CPU, their bytes, buffer copies on the CPU that
 /// touch it, their bytes.
 static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
@@ -180,13 +184,22 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
     let i = match regions.iter().position(|r| r.start <= at && end <= r.end) {
         Some(i) => i,
         None => {
-            let region = open_region(device, at, end)?;
+            let (region, pages) = open_region(device, at, end)?;
             regions.push(region);
             let n = regions.len() - 1;
+            bounds(&regions);
+            // The title may have mapped other pages there while the region
+            // was made, and [`forget`] passed it by: it was not within the
+            // bounds yet. Asked after the bounds are set, so that a change
+            // from here on does find it.
             let r = &regions[n];
+            if !still_shows(r.start, r.end, &pages) {
+                regions.pop();
+                bounds(&regions);
+                return Err((8, "mapped anew while it was opened".to_owned()));
+            }
             STATS[0].fetch_add(1, Ordering::Relaxed);
             STATS[1].fetch_add(r.end - r.start, Ordering::Relaxed);
-            bounds(&regions);
             n
         }
     };
@@ -197,10 +210,18 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
     Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at })
 }
 
+/// Whether the title's views of `[start, end)` still show `pages`.
+fn still_shows(start: u64, end: u64, pages: &[(usize, u64)]) -> bool {
+    crate::inplace::pages_in(start as usize, end as usize).is_some_and(|now| now == pages)
+}
+
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
 /// a view of ours of the same pages.
-fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usize, String)> {
+fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<(Region, Pages), (usize, String)> {
     let Some((first, bytes, section, offset)) = stretch(at as usize, (end - at) as usize) else {
+        if everywhere() && stitching() {
+            return open_stitched(device, at, end);
+        }
         return Err((3, format!("not one stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
     };
     // The whole stretch, kept to what may be ported: the next buffer in it
@@ -252,12 +273,96 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
             }
             // shortcut: the view stays mapped for good (the heap holds its
             // pages while anything names it).
-            Ok(Region { start: first, end: first + bytes, heap })
+            let pages = (0..bytes).step_by(K64 as usize).map(|i| (section, offset + i)).collect();
+            Ok((Region { start: first, end: first + bytes, heap }, pages))
         }
         Err(e) => {
             unmap();
             Err((5, format!("refused by the host: {e}")))
         }
+    }
+}
+
+/// `VICTORY_PORT_STITCH=0`: with [`everywhere`], pages that do not follow
+/// one another in their section are left to copies, as before.
+fn stitching() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("VICTORY_PORT_STITCH").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Regions opened over scattered pages, since the start.
+static STITCHED: AtomicU64 = AtomicU64::new(0);
+
+/// [`open_region`] of pages that do not follow one another in their
+/// section: lined up side by side in a view of ours, one 64 KiB view each
+/// (`card_scattered_pages_stitched`). Only `[at, end)`, which the title
+/// shows as one range of addresses.
+fn open_stitched(device: &ID3D12Device, at: u64, end: u64) -> Result<(Region, Pages), (usize, String)> {
+    let bytes = (end - at) as usize;
+    if end - at > MOST {
+        return Err((3, format!("{bytes:#x} bytes, over the most of a region")));
+    }
+    let Some(pages) = crate::inplace::pages_in(at as usize, end as usize) else {
+        return Err((3, format!("not all of it shown: {:?}", cover(at as usize, bytes))));
+    };
+    let view = line_up(&pages).ok_or_else(|| (5, format!("pages not lined up: {}", std::io::Error::last_os_error())))?;
+    let drop_view = || unline(view, pages.len());
+    if !committed(view, bytes) {
+        drop_view();
+        return Err((4, "pages of the stretch are not committed".to_owned()));
+    }
+    match crate::inplace::open(device, crate::inplace::From::Part(view, bytes)) {
+        Ok(heap) => {
+            STITCHED.fetch_add(1, Ordering::Relaxed);
+            // shortcut: the views stay mapped for good, as `open_region`'s.
+            Ok((Region { start: at, end, heap }, pages))
+        }
+        Err(e) => {
+            drop_view();
+            Err((5, format!("refused by the host: {e}")))
+        }
+    }
+}
+
+/// One reservation with a 64 KiB view of each of `pages` (section, offset)
+/// in turn: its address.
+fn line_up(pages: &[(usize, u64)]) -> Option<usize> {
+    const PAGE: usize = K64 as usize;
+    // SAFETY: a reservation of our own, split and mapped over piece by
+    // piece; each section is one a view of the title's shows, so its handle
+    // is open.
+    unsafe {
+        let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+        let hole = mem::VirtualAlloc2(process, std::ptr::null(), pages.len() * PAGE, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0)
+            .cast::<u8>();
+        if hole.is_null() {
+            return None;
+        }
+        for (i, &(section, offset)) in pages.iter().enumerate() {
+            let here = hole.add(i * PAGE);
+            if i + 1 < pages.len() {
+                mem::VirtualFree(here.cast(), PAGE, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER);
+            }
+            let view = mem::MapViewOfFile3(section as _, process, here.cast(), offset, PAGE, mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
+            if view.Value.is_null() {
+                // The views made, then what is left of the reservation.
+                unline(hole as usize, i);
+                mem::VirtualFree(here.cast(), 0, mem::MEM_RELEASE);
+                if i + 1 < pages.len() {
+                    mem::VirtualFree(here.add(PAGE).cast(), 0, mem::MEM_RELEASE);
+                }
+                return None;
+            }
+        }
+        Some(hole as usize)
+    }
+}
+
+/// Unmaps the first `pages` views of [`line_up`]'s at `view`.
+fn unline(view: usize, pages: usize) {
+    for i in 0..pages {
+        // SAFETY: a view of ours, nothing opened on it.
+        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: (view + i * K64 as usize) as *mut _ }) };
     }
 }
 
@@ -388,7 +493,7 @@ pub(crate) fn log(frames: f64) {
         "renderer port 1 (VICTORY_PORT_CONSTANTS=1): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
          (no host copy, nothing sent up or fetched back for them); per frame on the CPU: {:.0} fills read out of them ({:.1} KB), {:.1} buffer copies \
          touching them ({:.1} KB); since the start refused: {} not one stretch of a section, {} not committed, {} by the host, {} no buffer; {} regions \
-         forgotten (other pages mapped there); {} view-heap slots made anew over memory mapped again",
+         forgotten (other pages mapped there); {} view-heap slots made anew over memory mapped again; {} regions of scattered pages lined up; {} dropped for being mapped anew while opened",
         s[0],
         s[1] >> 20,
         s[2],
@@ -402,6 +507,8 @@ pub(crate) fn log(frames: f64) {
         s[6],
         s[7],
         REMADE.load(Ordering::Relaxed),
+        STITCHED.load(Ordering::Relaxed),
+        s[8],
     );
 }
 
@@ -573,6 +680,76 @@ mod tests {
             }
             crate::inplace::views_gone(base as usize, total);
             windows_sys::Win32::Foundation::CloseHandle(section);
+        }
+    }
+
+    /// Pages of a section that do not follow one another, lined up side by
+    /// side in a view of ours (one 64 KiB view each) and opened as one heap:
+    /// whether the kernel takes such a range, and whether the card reads and
+    /// writes the title's pages through it (`--ignored`, with
+    /// `scripts/libdrm-shared.sh`'s library).
+    #[test]
+    #[ignore]
+    fn card_scattered_pages_stitched() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        const K: usize = 64 << 10;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("a card");
+        let device = device.expect("a device");
+        // SAFETY (the whole test): the section, placeholders and views made here.
+        unsafe {
+            let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+            let whole = 1u64 << 30;
+            let section = mem::CreateFileMappingW(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                mem::PAGE_READWRITE | mem::SEC_COMMIT,
+                0,
+                whole as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            // 64 KiB views of `offsets`, side by side in one reservation.
+            let line = |offsets: &[u64]| -> usize {
+                let total = offsets.len() * K;
+                let hole = mem::VirtualAlloc2(process, std::ptr::null(), total, mem::MEM_RESERVE | mem::MEM_RESERVE_PLACEHOLDER, mem::PAGE_NOACCESS, std::ptr::null_mut(), 0).cast::<u8>();
+                assert!(!hole.is_null());
+                for (i, &offset) in offsets.iter().enumerate() {
+                    if i + 1 < offsets.len() {
+                        mem::VirtualFree(hole.add(i * K).cast(), K, mem::MEM_RELEASE | mem::MEM_PRESERVE_PLACEHOLDER);
+                    }
+                    let view = mem::MapViewOfFile3(section, process, hole.add(i * K).cast(), offset, K, mem::MEM_REPLACE_PLACEHOLDER, mem::PAGE_READWRITE, std::ptr::null_mut(), 0);
+                    assert!(!view.Value.is_null(), "{}", std::io::Error::last_os_error());
+                }
+                hole as usize
+            };
+            let mut rig = crate::inplace::Rig::new(&device).unwrap();
+            for pages in [4usize, 64, 1024] {
+                // Every seventh page of the section, backwards: no two follow.
+                let offsets: Vec<u64> = (0..pages).map(|i| ((pages - 1 - i) * 7 * K + K) as u64).collect();
+                let title = line(&offsets);
+                for i in 0..pages {
+                    std::slice::from_raw_parts_mut((title + i * K) as *mut u8, K).fill((i % 251) as u8 + 1);
+                }
+                let ours = line(&offsets);
+                let began = std::time::Instant::now();
+                let heap = crate::inplace::open(&device, crate::inplace::From::Part(ours, pages * K));
+                eprintln!("{pages} scattered pages: opened {:?} in {:?}", heap.as_ref().map(|_| ()), began.elapsed());
+                let Ok(heap) = heap else { continue };
+                let buffer = crate::inplace::place(&device, &heap, 0, (pages * K) as u64).expect("a buffer in the heap");
+                let mut reads = 0;
+                for i in [0, 1, pages / 2, pages - 1] {
+                    let got = rig.fetch(&buffer, (i * K) as u64, K);
+                    reads += u32::from(got.as_ref().is_ok_and(|g| g.iter().all(|&b| b == (i % 251) as u8 + 1)));
+                    if let Err(e) = got {
+                        eprintln!("  read of page {i}: {e}");
+                    }
+                }
+                let stored = rig.store(&buffer, ((pages - 1) * K) as u64, &[0xa5; 256]);
+                let shows = std::slice::from_raw_parts((title + (pages - 1) * K) as *const u8, 256).iter().all(|&b| b == 0xa5);
+                eprintln!("  the card reads the title's pages: {reads} of 4; its write shows there: {shows} ({stored:?}); device: {:?}", device.GetDeviceRemovedReason());
+            }
         }
     }
 }
