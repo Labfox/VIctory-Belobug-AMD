@@ -6324,7 +6324,15 @@ impl<'a> Lower<'a> {
                 max_vertices: 3 * MESH_QUARTER,
                 ..mesh
             };
-            let split = !fits(mesh) && mesh.max_vertices == 4 * MESH_QUARTER && mesh_split_on() && fits(quarters);
+            // (Not for the compute form of a host without mesh shaders,
+            // `with_mesh_as_compute`: it writes its outputs to a buffer, with
+            // no such cap, and its pull draw takes one instance a console
+            // group.)
+            let split = !MESH_AS_COMPUTE.get()
+                && !fits(mesh)
+                && mesh.max_vertices == 4 * MESH_QUARTER
+                && mesh_split_on()
+                && fits(quarters);
             let over = !split && !fits(mesh);
             if split {
                 mesh = quarters;
