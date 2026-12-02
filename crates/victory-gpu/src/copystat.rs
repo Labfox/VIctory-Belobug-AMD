@@ -1093,6 +1093,17 @@ fn log_memory() {
     {
         let [textures, staging] = pool;
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+        // Textures the card had no room for are asked for again instead of
+        // staying without a host copy for the run.
+        let no_room = crate::resource::NOT_MADE_FOR_NOW.load(std::sync::atomic::Ordering::Relaxed);
+        if no_room > 0 {
+            tracing::info!(
+                "host textures the card had no room for when asked: {} times since the start, {} of them \
+                 made on a later use",
+                no_room,
+                crate::resource::MADE_AFTER_NO_ROOM.load(std::sync::atomic::Ordering::Relaxed),
+            );
+        }
         let (kinds, unknown) = crate::book::census();
         if !kinds.is_empty() {
             let text: Vec<String> = kinds
