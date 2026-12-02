@@ -29,10 +29,11 @@
 # which are vkd3d: no mesh shaders, no SM 6.6. Proton's own launcher sets that; Proton's
 # `wine`, run directly as here, needs WINEDLLOVERRIDES.
 #
-# The HLSL compiler should be Microsoft's d3dcompiler_47 too: Wine's own (vkd3d-shader)
-# refuses most of the layer's compute passes (stores to indexed groupshared memory, isnan,
-# GetDimensions on RW textures). It is loaded when the prefix has it (`winetricks
-# d3dcompiler_47`) or it lies beside victory.exe; else this says how to get it.
+# The HLSL compiler should be Microsoft's d3dcompiler_47 of a Windows 10 or later SDK: Wine's
+# own (vkd3d-shader) refuses most of the layer's compute passes (stores to indexed groupshared
+# memory, isnan, GetDimensions on RW textures), and the one `winetricks d3dcompiler_47` installs
+# (the Windows 8.1 SDK's, 6.3.9600) has no shader model 5.1. scripts/d3dcompiler-linux.sh puts
+# one beside victory.exe; it is loaded from there or from the prefix's system32.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 
@@ -61,15 +62,21 @@ wine="$proton/files/bin/wine"
 export WINEPREFIX="${WINEPREFIX:-$HOME/.local/share/victory/prefix}"
 [[ -d "$WINEPREFIX/drive_c" ]] || { echo "No prefix at $WINEPREFIX. Make it: GAMEID=umu-0 WINEPREFIX=$WINEPREFIX PROTONPATH=GE-Proton umu-run wineboot -u" >&2; exit 1; }
 
-# Microsoft's HLSL compiler if it is there (Wine's own DLLs say "Wine builtin DLL" or "Wine
-# placeholder DLL" in their first bytes).
-native_compiler() { [[ -f "$1" ]] && ! head -c 128 "$1" | grep -aqE 'Wine (builtin|placeholder) DLL'; }
+# Microsoft's HLSL compiler if it is there, of a Windows 10 or later SDK (Wine's own DLLs say
+# "Wine builtin DLL" or "Wine placeholder DLL" in their first bytes; the 8.1 SDK's is 6.3).
+native_compiler() {
+    [[ -f "$1" ]] && ! head -c 128 "$1" | grep -aqE 'Wine (builtin|placeholder) DLL' || return 1
+    command -v strings >/dev/null || return 0
+    local version
+    version="$(strings -el "$1" | grep -A1 '^FileVersion$' | tail -1)"
+    [[ "${version%%.*}" =~ ^[0-9]+$ ]] && (( ${version%%.*} >= 10 ))
+}
 compiler=""
 if native_compiler "$(dirname "$victory")/d3dcompiler_47.dll" || native_compiler "$WINEPREFIX/drive_c/windows/system32/d3dcompiler_47.dll"; then
     compiler=";d3dcompiler_47=n"
 else
-    echo "Wine's own HLSL compiler is in use: most of the layer's compute passes will not build (argument clamps, indirect light)." >&2
-    echo "Get Microsoft's into the prefix once: GAMEID=umu-0 WINEPREFIX=$WINEPREFIX PROTONPATH=GE-Proton umu-run winetricks d3dcompiler_47" >&2
+    echo "No HLSL compiler of a Windows 10 SDK: most of the layer's compute passes will not build (argument clamps, indirect light)." >&2
+    echo "Get Microsoft's beside victory.exe once: D3DCOMPILER_ACCEPT_LICENSE=1 scripts/d3dcompiler-linux.sh $(dirname "$victory")" >&2
 fi
 
 # (Settings left over in this shell go, as in play.ps1; where your files are stays.)

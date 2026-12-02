@@ -164,12 +164,18 @@ scripts/play-linux.sh --exe <path of your copy's executable> --low-memory
 Wine's own `d3d12.dll` is vkd3d, without mesh shaders or SM 6.6: the launcher
 makes Wine load Proton's vkd3d-proton and DXVK instead (`WINEDLLOVERRIDES`).
 Wine's own HLSL compiler (vkd3d-shader) does not build most of the layer's
-compute passes (it has no stores to indexed groupshared memory, among others), so
-install Microsoft's into the prefix once; the launcher then loads it:
+compute passes (it has no stores to indexed groupshared memory, among others), and
+the one `winetricks d3dcompiler_47` installs (the Windows 8.1 SDK's) has no shader
+model 5.1. Fetch a Windows 10 SDK's beside `victory.exe` once; the launcher then
+loads it:
 
 ```sh
-GAMEID=umu-0 WINEPREFIX=~/.local/share/victory/prefix PROTONPATH=GE-Proton umu-run winetricks d3dcompiler_47
+D3DCOMPILER_ACCEPT_LICENSE=1 scripts/d3dcompiler-linux.sh   # Microsoft's d3dcompiler_47 (Windows SDK 10.0.26100)
 ```
+
+Without clang and lld, `scripts/build-linux.sh` also builds with Rust's own
+linker: link `lld-link` to `rust-lld` (`ln -s "$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld" ~/.local/bin/lld-link`)
+and set `CARGO_FEATURE_PURE=1` so that blake3 needs no C compiler.
 
 Under Wine, `D3DCompile` is vkd3d-shader's, which embeds no `[RootSignature]`,
 so the layer's own passes make their root signatures in code (`crates/victory-gpu/src/rootsig.rs`;

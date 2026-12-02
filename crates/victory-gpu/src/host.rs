@@ -135,9 +135,11 @@ pub(crate) fn under_wine() -> bool {
 /// refuses stores and atomics to indexed groupshared memory, `isnan` and
 /// `GetDimensions` on a `RWTexture`: most of our compute passes (the
 /// argument clamps, the indirect light stand-in) are not made with it.
-/// Microsoft's compiler in the prefix (`winetricks d3dcompiler_47`, loaded
-/// with `WINEDLLOVERRIDES=d3dcompiler_47=n`, as `scripts/play-linux.sh`
-/// does when it is there) makes them all.
+/// Microsoft's compiler of a Windows 10 or later SDK (fetched by
+/// `scripts/d3dcompiler-linux.sh`, loaded with
+/// `WINEDLLOVERRIDES=d3dcompiler_47=n`, as `scripts/play-linux.sh` does when
+/// it is there) makes them all; the Windows 8.1 SDK's has no shader model
+/// 5.1, and is named in the log at the start.
 pub(crate) fn wine_compiler() -> bool {
     static BUILTIN: OnceLock<bool> = OnceLock::new();
     *BUILTIN.get_or_init(|| {
@@ -161,7 +163,17 @@ pub(crate) fn wine_compiler() -> bool {
                  scripts/play-linux.sh loads Microsoft's"
             );
         } else {
-            tracing::info!("D3DCompile is Microsoft's d3dcompiler_47 (native in the Wine prefix)");
+            // The Windows 8.1 SDK's (what `winetricks d3dcompiler_47` installs,
+            // 6.3.9600) has no shader model 5.1, which every pass of ours is.
+            let sm51 = compile("[numthreads(1, 1, 1)] void main() {}", windows::core::s!("main"), windows::core::s!("cs_5_1"));
+            match sm51 {
+                Ok(_) => tracing::info!("D3DCompile is Microsoft's d3dcompiler_47 (native under Wine), with shader model 5.1"),
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "D3DCompile is a d3dcompiler_47 without shader model 5.1 (the Windows 8.1 SDK's?): the layer's \
+                     compute passes do not build; scripts/d3dcompiler-linux.sh fetches a Windows 10 SDK's"
+                ),
+            }
         }
         builtin
     })
