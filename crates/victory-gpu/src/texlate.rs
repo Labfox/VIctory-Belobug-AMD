@@ -28,9 +28,16 @@ pub(crate) enum Kind {
     /// The last look that found a slot's memory away to its upload: how
     /// late its memory's arrival was noticed, at most.
     Noticed = 5,
+    /// The same, for the slots found there by a timed look (their memory
+    /// came with no news of it: no write of the slot, nothing mapped under
+    /// it that the runtime told of), not woken by such news: what the
+    /// looks' cadence (`VICTORY_TEXTURE_LOOK_MS`, `VICTORY_TEXTURE_LOOK_CAP`)
+    /// costs. Their count, set against the waited ones', is the share of
+    /// arrivals only a look finds.
+    Looked = 6,
 }
 
-const KINDS: usize = 6;
+const KINDS: usize = 7;
 /// Upper bounds of the buckets, in ms (the last is open).
 const BOUNDS: [u64; 14] = [16, 33, 66, 100, 166, 250, 500, 1000, 2000, 4000, 8000, 16000, 32000, u64::MAX];
 
@@ -55,6 +62,30 @@ static PARTLY: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> =
 
 /// A view of placed texture `texture` from level `first` is made.
 pub(crate) fn viewed(texture: usize, first: u32) {
+    // Said by this thread in this frame already, from level 0 or from
+    // another: nothing new (`VICTORY_VIEWED_QUICK`, on; `0`: every view
+    // through the lock). Every placed texture a draw reads came here, from
+    // every translating thread, through the one lock of the table (with the
+    // map of placed textures, 2 % of their time in a profile while driving).
+    type Said = (u64, [(usize, bool); 256]);
+    thread_local! {
+        static SAID: std::cell::Cell<Option<Box<Said>>> = const { std::cell::Cell::new(None) };
+    }
+    if crate::toggled!("VICTORY_VIEWED_QUICK") {
+        let frame = crate::frame::current();
+        let whole = first == 0;
+        let at = (texture.wrapping_mul(0x9E37_79B9) >> 8) % 256;
+        let mut said = SAID.take().unwrap_or_else(|| Box::new((frame, [(0, false); 256])));
+        if said.0 != frame {
+            *said = (frame, [(0, false); 256]);
+        }
+        let new = said.1[at] != (texture, whole);
+        said.1[at] = (texture, whole);
+        SAID.set(Some(said));
+        if !new {
+            return;
+        }
+    }
     let mut partly = PARTLY.lock().unwrap_or_else(|e| e.into_inner());
     let partly = partly.get_or_insert_with(std::collections::HashMap::new);
     if first == 0 {
@@ -112,6 +143,7 @@ pub(crate) fn line() -> String {
         "upload to a new texture shown",
         "first viewed in part to shown whole",
         "last look that found the memory away to the upload",
+        "the same, found by a timed look (no news of the memory)",
     ];
     let mut parts = Vec::new();
     for (k, name) in NAMES.iter().enumerate() {

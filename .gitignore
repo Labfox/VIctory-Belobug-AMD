@@ -27,7 +27,6 @@
 
 # Executables, libraries, symbols
 *.exe
-*.dll
 *.pdb
 *.lib
 *.sys
@@ -76,3 +75,4 @@
 *.swp
 Thumbs.db
 .DS_Store
+/.claude

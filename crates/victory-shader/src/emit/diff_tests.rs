@@ -164,7 +164,7 @@ const CASES: &[(&str, &str)] = &[
 const CS_RS: &str = "RootConstants(num32BitConstants=4, b0), \
                      DescriptorTable(SRV(t0, numDescriptors=4)), DescriptorTable(Sampler(s0)), \
                      DescriptorTable(UAV(u0, numDescriptors=4)), CBV(b1), SRV(t4), \
-                     DescriptorTable(SRV(t0, space=2, numDescriptors=9)), \
+                     DescriptorTable(SRV(t0, space=2, numDescriptors=10)), \
 \
                      StaticSampler(s3, filter=FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT, \
                          comparisonFunc=COMPARISON_LESS_EQUAL, \
@@ -194,6 +194,7 @@ Buffer<float> half16 : register(t6, space2);
 Buffer<float4> snorm8x4 : register(t7, space2);
 RWTexture2D<uint> ut : register(u2);
 TextureCube cubet : register(t8, space2);
+TextureCubeArray cubea : register(t9, space2);
 #define FMT(numeric, data) ((numeric) << 4 | (data))
 #define CS [RootSignature(RS)] [numthreads(8, 8, 1)] \
     void cs(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID, \
@@ -456,6 +457,25 @@ const CS_CASES: &[(&str, &str)] = &[
             float4 p = cubet.SampleLevel(smp, dir, 0);
             float4 q = cubet.SampleLevel(smp, -dir.zxy, 0);
             outb.Store4(16 * (d.y * 16 + d.x), asuint(p + q * 3));
+        }"#,
+    ),
+    // Cube array sampling: the console samples a 2D array through the cube
+    // array's descriptor, its face operand the face plus 8 × the rounded
+    // slice (`emit/cube.rs`); the host samples the cube array. Every face
+    // of both cubes, slices that round either way, and the size.
+    (
+        "cube array sampling",
+        r#"CS {
+            float sg = (i & 8) ? -2 : 2;
+            float a = (d.x & 3) - 1.5, b = (d.y & 3) - 1.5;
+            uint ax = i % 3;
+            float3 dir = ax == 0 ? float3(sg, a, b) : ax == 1 ? float3(a, sg, b) : float3(a, b, sg);
+            float slice = (d.y >> 2) * 0.3;
+            float4 p = cubea.SampleLevel(smp, float4(dir, slice), 0);
+            float4 q = cubea.SampleLevel(smp, float4(-dir.zxy, 0.9 - slice), 0);
+            uint w, h, e, l;
+            cubea.GetDimensions(0, w, h, e, l);
+            outb.Store4(16 * (d.y * 16 + d.x), asuint(p + q * 3 + float4(w, h * 2, e * 4, l * 8)));
         }"#,
     ),
     // A local array indexed per lane (M0-relative VGPR moves), bit fields
@@ -1113,6 +1133,10 @@ fn translated_compute_matches_pc() {
             ]
         })
         .collect();
+    // Two cubes: the face and the cube in red, the texel in green and blue.
+    let cube_array_texels: Vec<[f32; 4]> = (0..192)
+        .map(|i| [(i / 16) as f32, (i % 4) as f32 * 0.25, (i / 4 % 4) as f32 * 0.25, 1.0])
+        .collect();
     // Buffers: 16 float4, 8 structures of 16 bytes, 32 raw dwords; the
     // root CBV's 16 float4 and the root SRV's 32 dwords.
     let floats = |n: usize, scale: f32| -> Vec<u32> {
@@ -1165,6 +1189,7 @@ fn translated_compute_matches_pc() {
             typed_view(DXGI_FORMAT_R16_FLOAT, 2),
             typed_view(DXGI_FORMAT_R8G8B8A8_SNORM, 4),
             View::Cube(4, 1, &cube_texels),
+            View::CubeArray(4, 2, &cube_array_texels),
         ])
         .collect();
     let root_cbv = floats(64, -0.125);

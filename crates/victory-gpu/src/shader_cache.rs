@@ -116,6 +116,8 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_LOCAL",
             "VICTORY_LDS_FLAGS",
             "VICTORY_F16_NEAREST",
+            "VICTORY_F16_MODE",
+            "VICTORY_CS_DERIVATIVES",
             "VICTORY_HELPER_OWN",
             "VICTORY_FIRSTLANE_OWN",
             "VICTORY_FIRST_HALF",
@@ -123,6 +125,8 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            "VICTORY_CUBE_ARRAYS",
+            "VICTORY_F32_DENORM",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -139,6 +143,17 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // The node test's second half looked up again (`VICTORY_BVH_PAGE_REUSE=0`),
+        // likewise only when set.
+        if !victory_shader::emit::bvh_page_reuse() {
+            bytes.extend_from_slice(b"VICTORY_BVH_PAGE_REUSE=0");
+        }
+        // The form of legacy products (`VICTORY_LEGACY_MUL`), likewise only
+        // when set: a set of translations of its own per form.
+        if let Some(form) = victory_shader::emit::legacy_mul_key() {
+            bytes.extend_from_slice(b"VICTORY_LEGACY_MUL=");
+            bytes.extend_from_slice(form.as_bytes());
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -152,6 +167,13 @@ fn build() -> [u8; 32] {
 /// What tells one set of translations from another ([`build`]).
 pub(crate) fn translation() -> [u8; 32] {
     build()
+}
+
+/// Hex encoding of the current shader translation build key (probing the host
+/// first so GPU capabilities are included, as [`precompile`] does).
+pub fn translation_hex() -> String {
+    let _ = crate::host::host();
+    blake3::Hash::from(build()).to_hex().to_string()
 }
 
 /// Puts the translation of `container` into the cache before any title asks
@@ -174,6 +196,17 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    // A diagnostic (`VICTORY_ZERO_MIP_LOADS=<hash>,…`): the programs named
+    // read zeros from every level they load (the title's culling programs:
+    // nothing in front of anything in their depth pyramid). Translated
+    // anew each run, not cached.
+    if let Ok(names) = std::env::var("VICTORY_ZERO_MIP_LOADS") {
+        let hash = &blake3::hash(container).to_hex()[..16];
+        if names.split(',').any(|n| n.trim().eq_ignore_ascii_case(hash)) {
+            tracing::warn!(hash, "VICTORY_ZERO_MIP_LOADS: this program's level reads give zeros");
+            return victory_shader::emit::with_zero_mip_loads(|| translate(container));
+        }
+    }
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
         None => translate(container),

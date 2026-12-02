@@ -69,7 +69,8 @@ struct Job {
     flown: u64,
     ms: u64,
     causes: [u64; 4],
-    phase: usize,
+    /// The `VICTORY_AB` switches on when it was drawn (`crate::ab::bits`).
+    phase: u32,
 }
 
 /// Read-back buffers not in use.
@@ -199,8 +200,7 @@ pub(crate) fn sent(taken: Taken, flown: u64, frame: u64) {
         flown,
         ms: crate::host::now_ms(),
         causes: crate::descriptor::host::pop_causes(),
-        phase: usize::from(crate::ab::pick("VICTORY_KEEP_SHOWN").unwrap_or(false))
-            + 2 * usize::from(crate::ab::pick("VICTORY_UPLOAD_AHEAD").unwrap_or(false)),
+        phase: crate::ab::bits(),
     };
     let _ = to.send(job);
 }
@@ -221,7 +221,7 @@ struct Picture {
     frame: u64,
     ms: u64,
     causes: [u64; 4],
-    phase: usize,
+    phase: u32,
     rgb: Vec<u8>,
     half: Vec<[i16; 3]>,
     /// Per block: how much it differs from the frame before.
@@ -313,7 +313,8 @@ fn save(p: &mut Picture) {
 fn watch(from: &mpsc::Receiver<Job>) {
     let all = std::env::var_os("VICTORY_POP_ALL").is_some_and(|v| v == "1");
     let mut last: VecDeque<Picture> = VecDeque::new();
-    let mut seen: [Seen; 4] = Default::default();
+    // By the `VICTORY_AB` switches on (`crate::ab::bits`).
+    let mut seen: std::collections::BTreeMap<u32, Seen> = std::collections::BTreeMap::new();
     let mut told = crate::host::now_ms();
     let mut sets = 0;
     while let Ok(job) = from.recv() {
@@ -352,7 +353,7 @@ fn watch(from: &mpsc::Receiver<Job>) {
         }
         if let [first, before, now, after] = last.make_contiguous() {
             let (blips, steps) = judge(&before.rgb, &now.rgb, &after.rgb, &before.changed);
-            let side = &mut seen[now.phase];
+            let side = seen.entry(now.phase).or_default();
             side.frames += 1;
             side.blips += blips as u64;
             side.blip_frames += u64::from(blips > 0);
@@ -378,11 +379,11 @@ fn watch(from: &mpsc::Receiver<Job>) {
         }
         if crate::host::now_ms().saturating_sub(told) > 5000 {
             told = crate::host::now_ms();
-            for (n, s) in seen.iter().enumerate().filter(|(_, s)| s.frames > 0) {
+            for (&bits, s) in seen.iter().filter(|(_, s)| s.frames > 0) {
+                let label = crate::ab::label(bits);
                 tracing::info!(
-                    "pop watch, since the start, A/B VICTORY_KEEP_SHOWN {} VICTORY_UPLOAD_AHEAD {}: {} frames, blips in {} of them ({} blocks of 16x16), {} frames whose picture stood still with {} blocks stepped, lone blocks in {} frames ({} blocks)",
-                    n & 1,
-                    n >> 1,
+                    "pop watch, since the start, A/B [{}]: {} frames, blips in {} of them ({} blocks of 16x16), {} frames whose picture stood still with {} blocks stepped, lone blocks in {} frames ({} blocks)",
+                    if label.is_empty() { "none (VICTORY_AB not set)" } else { label.as_str() },
                     s.frames,
                     s.blip_frames,
                     s.blips,

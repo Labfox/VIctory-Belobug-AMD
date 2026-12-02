@@ -5,8 +5,11 @@
 
 mod census;
 mod inspect;
+#[cfg(windows)]
+mod launcher;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
+mod rpf_scan;
 mod run;
 mod shader;
 mod translate;
@@ -72,6 +75,12 @@ enum Command {
         /// Also list the decoded native instructions (implies --verbose).
         #[arg(long)]
         disasm: bool,
+        /// Count every opcode use by signature (encoding form, operand
+        /// kinds, modifiers: `victory_shader::gfx10::signature`) into this
+        /// file, tab-separated: uses, programs, an example program
+        /// (hash and stage), signature; most used first.
+        #[arg(long)]
+        ops: Option<PathBuf>,
     },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
@@ -117,6 +126,9 @@ enum Command {
         /// one line each: hash, where it was found, why.
         #[arg(long)]
         list: Option<PathBuf>,
+        /// Emit machine-readable `PROGRESS` lines for the launcher UI.
+        #[arg(long, hide = true)]
+        progress: bool,
     },
     /// Make the host pipelines of every pipeline the title ever created
     /// (runs with `VICTORY_PIPELINE_BOOK=1` write them down), so that the
@@ -129,7 +141,10 @@ enum Command {
     /// for this invocation.
     #[cfg(windows)]
     Warm {
-        /// Processes at once (default: two thirds of the logical cores).
+        /// Pipelines made at once (default: two thirds of the logical cores),
+        /// on threads of at most 8 processes: AMD's driver keeps what only 10
+        /// processes of one executable compile at a time where the runs read
+        /// it (`VICTORY_WARM_PROCESSES` sets the processes).
         #[arg(long, value_parser = parse_jobs)]
         jobs: Option<usize>,
         /// At most this many pipelines.
@@ -144,6 +159,15 @@ enum Command {
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
+        /// (Threads such a process makes them on.)
+        #[arg(long, hide = true, default_value_t = 1)]
+        threads: usize,
+        /// Report shader & pipeline cache freshness and exit.
+        #[arg(long, hide = true)]
+        check: bool,
+        /// Emit machine-readable `PROGRESS` lines for the launcher UI.
+        #[arg(long, hide = true)]
+        progress: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -169,6 +193,24 @@ enum Command {
     /// docs/replay.md).
     #[cfg(all(windows, feature = "diagnostics"))]
     Replay(replay::Replay),
+    /// Inflate every entry stream of one of the title's RPF9 archives (names
+    /// are not known: streams are listed by offset) into a folder of yours.
+    RpfScan {
+        archive: PathBuf,
+        /// Folder for index.txt, labels.tsv and the streams written.
+        #[arg(long)]
+        out: PathBuf,
+        /// Write the streams holding this text, or this `0x`-prefixed
+        /// little-endian u32 (a label or name hash); repeatable.
+        #[arg(long)]
+        find: Vec<String>,
+        /// Write every stream.
+        #[arg(long)]
+        all: bool,
+        /// List the labels of every text database found (hash, string).
+        #[arg(long)]
+        labels: bool,
+    },
     /// Show the resolved configuration and check it.
     Config,
 }
@@ -199,6 +241,11 @@ fn main() -> Result<()> {
     if victory_hle::modules::audio::capture::child() {
         return Ok(());
     }
+    // Started without arguments, as from Explorer: the launcher.
+    #[cfg(windows)]
+    if std::env::args_os().len() <= 1 {
+        return launcher::run();
+    }
     let cli = Cli::parse();
     match cli.command {
         Command::Inspect {
@@ -216,7 +263,8 @@ fn main() -> Result<()> {
             paths,
             verbose,
             disasm,
-        } => shader::run(paths, verbose || disasm, disasm),
+            ops,
+        } => shader::run(paths, verbose || disasm, disasm, ops),
         Command::Translate {
             paths,
             validate,
@@ -239,9 +287,15 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs, wave)
         }
-        Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
+        Command::Shaders { paths, jobs, list, progress } => translate::precompile(paths, jobs, list, progress),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, these, threads, check, progress } => {
+            if check {
+                warm::check_status()
+            } else {
+                warm::run(jobs, limit, again, used, these, threads, progress)
+            }
+        }
         Command::Run {
             exe,
             unimplemented,
@@ -255,6 +309,7 @@ fn main() -> Result<()> {
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
+        Command::RpfScan { archive, out, find, all, labels } => rpf_scan::run(&archive, &out, &find, all, labels),
         Command::Config => show_config(),
     }
 }

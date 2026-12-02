@@ -140,7 +140,7 @@ const COUNTERS: usize = 80;
 struct Bank<const N: usize>([AtomicU64; N]);
 
 /// The sets.
-const BANKS: usize = 32;
+const BANKS: usize = 128;
 
 static COUNT: [Bank<COUNTERS>; BANKS] = [const { Bank([const { AtomicU64::new(0) }; COUNTERS]) }; BANKS];
 
@@ -391,16 +391,103 @@ fn block_class(size: usize) -> usize {
     }
 }
 
+/// Flush threshold for per-thread small-block deltas into [`OWN`].
+///
+/// Kept small enough that the periodic memory line stays accurate while
+/// cutting atomic RMWs in the global allocator by ~64x.
+const OWN_FLUSH: u32 = 64;
+
+/// Per-thread batch of wrapping deltas for small blocks in [`OWN`]:
+/// `[class0_bytes, class1_bytes, class0_count, class1_count]`.
+/// Uses `const` initialization with no `Drop` so TLS access inside
+/// [`GlobalAlloc`] never allocates or registers a thread-exit destructor.
+struct OwnBatch {
+    ops: std::cell::Cell<u32>,
+    delta: [std::cell::Cell<u64>; 4],
+}
+
+impl OwnBatch {
+    const fn new() -> Self {
+        Self {
+            ops: std::cell::Cell::new(0),
+            delta: [const { std::cell::Cell::new(0) }; 4],
+        }
+    }
+
+    #[inline]
+    fn flush(&self) {
+        const SLOTS: [usize; 4] = [0, 1, 4, 5];
+        let own = &OWN[bank()].0;
+        for (i, &slot) in SLOTS.iter().enumerate() {
+            let d = self.delta[i].replace(0);
+            if d != 0 {
+                own[slot].fetch_add(d, Relaxed);
+            }
+        }
+        self.ops.set(0);
+    }
+}
+
+thread_local!(static OWN_BATCH: OwnBatch = const { OwnBatch::new() });
+
+#[inline]
 fn own(size: usize, made: bool) {
     let class = block_class(size);
-    let own = &OWN[bank()].0;
-    if made {
-        own[class].fetch_add(size as u64, Relaxed);
-        own[4 + class].fetch_add(1, Relaxed);
-    } else {
-        own[class].fetch_sub(size as u64, Relaxed);
-        own[4 + class].fetch_sub(1, Relaxed);
+    let bytes = if made { size as u64 } else { (size as u64).wrapping_neg() };
+    let count = if made { 1u64 } else { u64::MAX };
+    // Large blocks (>= 64 KiB) are rare and worth reflecting immediately.
+    if class >= 2 {
+        let own = &OWN[bank()].0;
+        own[class].fetch_add(bytes, Relaxed);
+        own[4 + class].fetch_add(count, Relaxed);
+        return;
     }
+    if OWN_BATCH
+        .try_with(|b| {
+            b.delta[class].set(b.delta[class].get().wrapping_add(bytes));
+            b.delta[2 + class].set(b.delta[2 + class].get().wrapping_add(count));
+            let ops = b.ops.get() + 1;
+            if ops >= OWN_FLUSH {
+                b.flush();
+            } else {
+                b.ops.set(ops);
+            }
+        })
+        .is_err()
+    {
+        let own = &OWN[0].0;
+        own[class].fetch_add(bytes, Relaxed);
+        own[4 + class].fetch_add(count, Relaxed);
+    }
+}
+
+#[inline]
+fn own_realloc(old_size: usize, new_size: usize) {
+    let old_class = block_class(old_size);
+    let new_class = block_class(new_size);
+    if old_class == new_class && old_class < 2 {
+        let diff = (new_size as u64).wrapping_sub(old_size as u64);
+        if diff == 0 {
+            return;
+        }
+        if OWN_BATCH
+            .try_with(|b| {
+                b.delta[old_class].set(b.delta[old_class].get().wrapping_add(diff));
+                let ops = b.ops.get() + 1;
+                if ops >= OWN_FLUSH {
+                    b.flush();
+                } else {
+                    b.ops.set(ops);
+                }
+            })
+            .is_err()
+        {
+            OWN[0].0[old_class].fetch_add(diff, Relaxed);
+        }
+        return;
+    }
+    own(old_size, false);
+    own(new_size, true);
 }
 
 /// Our own blocks of [`BIG`] bytes and more alive now: where each is (0:
@@ -443,12 +530,17 @@ fn big_blocks() -> String {
 /// additions per allocation and per release: diagnostics builds only).
 struct Counting;
 
-// SAFETY: every call goes to the system's allocator unchanged; only
-// counters are kept beside it.
+// SAFETY: every call goes to the system's allocator unchanged, or for a big
+// block to its virtual memory (`crate::bigalloc`, by layout); only counters
+// are kept beside it.
 unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { std::alloc::System.alloc(layout) };
+        let mut at = unsafe { crate::bigalloc::alloc(layout, false) };
+        if at.is_null() && victory_core::last_words::out_of_memory(layout.size()) {
+            // SAFETY: as above; once, after the reserve was given back.
+            at = unsafe { crate::bigalloc::alloc(layout, false) };
+        }
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -458,7 +550,11 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        let mut at = unsafe { crate::bigalloc::alloc(layout, true) };
+        if at.is_null() && victory_core::last_words::out_of_memory(layout.size()) {
+            // SAFETY: as above; once, after the reserve was given back.
+            at = unsafe { crate::bigalloc::alloc(layout, true) };
+        }
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -470,15 +566,18 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         own(layout.size(), false);
         big(at, layout.size(), false);
         // SAFETY: the caller's contract, passed on.
-        unsafe { std::alloc::System.dealloc(at, layout) };
+        unsafe { crate::bigalloc::dealloc(at, layout) };
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
+        let mut moved = unsafe { crate::bigalloc::realloc(at, layout, size) };
+        if moved.is_null() && victory_core::last_words::out_of_memory(size) {
+            // SAFETY: as above (a failed realloc leaves the block as it was).
+            moved = unsafe { crate::bigalloc::realloc(at, layout, size) };
+        }
         if !moved.is_null() {
-            own(layout.size(), false);
-            own(size, true);
+            own_realloc(layout.size(), size);
             big(at, layout.size(), false);
             big(moved, size, true);
         }
@@ -506,6 +605,33 @@ mod command_tests {
         );
         assert_eq!(command_key("texture upload 0x271b61c28b0 (2048x2048x1 f99 mips 10) sub 0"), "texture upload");
         assert_eq!(command_key("alias copy of 0x26f66aca780 into 0x26fbdc93890"), "alias copy");
+    }
+}
+
+#[cfg(test)]
+mod commit_tests {
+    use super::{COMMAND_CHUNK, CommitParts, commit_parts};
+
+    /// Play-20261128-034429 at 09:49:31: the numbers its lines gave, split.
+    #[test]
+    fn private_memory_is_split_by_where_it_lies() {
+        const MB: u64 = 1 << 20;
+        let parts = commit_parts(32_883 * MB, 10_022 * MB, 12_464 * MB, [8_269 * MB, 8_206 * MB], 2_149 + 2_088);
+        assert_eq!(
+            parts,
+            CommitParts {
+                local: 10_022 * MB,
+                local_named: 8_269 * MB,
+                shared: 12_464 * MB,
+                shared_named: 8_206 * MB,
+                command: 4_237 * COMMAND_CHUNK,
+                shared_unnamed: 21 * MB,
+                rest: 10_397 * MB,
+            }
+        );
+        // Nothing below zero when the counts overlap.
+        let parts = commit_parts(MB, 2 * MB, 2 * MB, [3 * MB, 3 * MB], 5);
+        assert_eq!((parts.rest, parts.shared_unnamed, parts.shared_named), (0, 0, 2 * MB));
     }
 }
 
@@ -803,6 +929,94 @@ fn log_memory_map() {
     );
 }
 
+/// Command memory the driver gives each command allocator when its first
+/// list is recorded, in the PC's memory the card reads, and keeps through
+/// `Reset` (`tests/allocator_memory.rs`: 1,024 KB on the RX 9070 XT's
+/// driver; a recording grows it in steps of as much).
+const COMMAND_CHUNK: u64 = 1 << 20;
+
+/// [`commit_parts`]' answer: the process's private bytes split by where
+/// they lie, all in bytes.
+#[derive(Debug, PartialEq, Eq)]
+struct CommitParts {
+    /// The card's own memory in use, and of it what the ledger names.
+    local: u64,
+    local_named: u64,
+    /// The PC's memory the card uses, of it what the ledger names, the
+    /// command memory of the allocators alive (at least), and the rest.
+    shared: u64,
+    shared_named: u64,
+    command: u64,
+    shared_unnamed: u64,
+    /// Private bytes in neither: the title's heaps, our own allocations,
+    /// the driver's own.
+    rest: u64,
+}
+
+/// Splits `private` bytes: the card's memory in use (`local`, `shared`, as
+/// the system counts it for the process; the card's own memory counts
+/// against the commit as well on this driver), what the ledger names of
+/// each (`named`), and `allocators` command allocators' memory.
+fn commit_parts(private: u64, local: u64, shared: u64, named: [u64; 2], allocators: u64) -> CommitParts {
+    let command = allocators * COMMAND_CHUNK;
+    CommitParts {
+        local,
+        local_named: named[0].min(local),
+        shared,
+        shared_named: named[1].min(shared),
+        command,
+        shared_unnamed: shared.saturating_sub(named[1]).saturating_sub(command),
+        rest: private.saturating_sub(local + shared),
+    }
+}
+
+/// The memory line's split of the commit: what the card's memory, the
+/// command allocators and the rest hold of the process's private bytes, and
+/// what the commit valve did (`crate::commit`). `card`: the card's budget
+/// and use as [`log_memory`] has them; `windows`: the windows' bytes.
+///
+/// (Play-20261128-034429 at 09:49:31: 32,883 MB private = 10,022 MB of the
+/// card's own + 12,464 MB of the PC's shared with the card + 10,397 MB; of
+/// the shared, the ledger named 8,206 MB, and the 4,258 MB it did not were
+/// about the 2,149 host lists' and 2,088 preludes' command allocators.)
+fn log_commit(private: u64, card: [u64; 4], windows: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mb = |v: u64| v as f64 / (1 << 20) as f64;
+    let lists = crate::host::ALIVE[0].load(Relaxed);
+    let own_preludes = crate::host::OWN_PRELUDES.load(Relaxed);
+    let pooled = crate::host::preludes::counts();
+    let named = if crate::ledger::on() { crate::ledger::totals() } else { [0, 0] };
+    let parts = commit_parts(private, card[1], card[3], named, lists + own_preludes + pooled[2]);
+    let own: u64 = (0..4).map(owned).sum();
+    tracing::info!(
+        "memory, what the commit holds: {:.0} MB private = the card's own memory in use {:.0} MB (it counts against \
+         the commit too) + the PC's memory the card uses {:.0} MB + the rest {:.0} MB; of the card's own, the ledger \
+         names {:.0} MB; of the PC's, the ledger names {:.0} MB (windows of title memory {:.0} MB among them), command \
+         memory is at least {:.0} MB (1 MB for each command allocator: {} host lists, {} preludes of their own, {} \
+         pooled for preludes, with {} lists kept, of {} allocators and {} lists made; VICTORY_PRELUDE_POOL), and \
+         {:.0} MB is not named; of the \
+         rest our own allocations are {:.0} MB (the title's heaps and the driver's own are the others: the memory map \
+         line); {}",
+        mb(private),
+        mb(parts.local),
+        mb(parts.shared),
+        mb(parts.rest),
+        mb(parts.local_named),
+        mb(parts.shared_named),
+        mb(windows),
+        mb(parts.command),
+        lists,
+        own_preludes,
+        pooled[2],
+        pooled[3],
+        pooled[0],
+        pooled[1],
+        mb(parts.shared_unnamed),
+        mb(own),
+        crate::commit::line(),
+    );
+}
+
 /// Logs where the memory is: the process and the PC, then what this crate
 /// holds by kind (alive now), then the host buffers made since the start.
 fn log_memory() {
@@ -907,7 +1121,7 @@ fn log_memory() {
     }
     let targets = crate::resource::targets_census();
     tracing::info!(
-        "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; and {} copies of textures the title fills that the host          copied into {:.0} MB",
+        "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; {} {:.0} MB were not used for 30 s, held or not; and {} copies of textures the title fills that the host          copied into {:.0} MB",
         targets[0],
         mb(targets[1]),
         targets[10],
@@ -918,18 +1132,23 @@ fn log_memory() {
         mb(targets[5]),
         targets[6],
         mb(targets[7]),
+        targets[12],
+        mb(targets[13]),
         targets[8],
         mb(targets[9]),
     );
     tracing::info!(
         "memory let go since the start: {} windows outside buffers {:.0} MB, {} staging buffers \
          {:.0} MB; of the windows alive, {:.0} MB lie between the lowest and highest address \
-         asked for in each",
+         asked for in each; the translating threads' caches of made views begun anew for want of memory {} times \
+         (idle times by the smaller of free memory and commit left, {:.0} MB now: VICTORY_IDLE_BY_COMMIT)",
         windows[0],
         mb(windows[1]),
         stagings[0],
         mb(stagings[1]),
         mb(windows[2]),
+        windows[3],
+        mb(crate::host::available_ram().unwrap_or(0)),
     );
     tracing::info!(
         "memory: {:.0} MB private ({:.0} MB of it in memory; the PC has {:.0} MB free and {:.0} MB \
@@ -961,6 +1180,18 @@ fn log_memory() {
         made[4],
         mb(made[5]),
     );
+    // The run of 2026-11-27 10:38 had 0.3-2 GB left to commit for its last
+    // 75 s and ended without a word (`victory_core::last_words`).
+    if left < 2 << 30 {
+        tracing::warn!(
+            "the PC's memory is nearly all committed: {:.0} MB left to commit, ours {:.0} MB private; when none \
+             is left allocations fail and the process ends (close other programs, or give Windows' page file \
+             room to grow)",
+            mb(left),
+            mb(private),
+        );
+    }
+    log_commit(private, card, copies[3]);
     tracing::info!(
         "memory, placed textures: {} of them were asked for again with other filler words in their description          (one resource and host copy each since the filler left the key; VICTORY_PLACED_FILLER=1 keeps it)",
         crate::resource::placed_filler_twins()
@@ -1009,6 +1240,7 @@ fn log_memory() {
     // what host lists cost, the card's share that is the layer's own or
     // the title's no more, and which big blocks are ours.
     let lists: Vec<u64> = crate::host::LISTS.iter().map(|l| l.load(Relaxed)).collect();
+    crate::descriptor::say_shapes();
     tracing::info!(
         "memory, more: views named whole in their records since the start: {} constant buffer \
          views, {} views of placed memory; of the view table's entries {} are constant buffer \
@@ -1041,14 +1273,21 @@ fn log_memory() {
             "write watch: {taken} pages of 64 KiB taken as written unasked since the last line (VICTORY_ASK_HOT); {hot} hot of {known} pages asked about"
         );
     }
+    let reused = crate::shadow::window_reused();
     tracing::info!(
         "memory, windows: the {:.0} MB of windows lie over {:.0} MB of title memory (the rest is \
          memory that is in more than one window, and is copied once for each); asks given a window \
-         that holds them since the start (VICTORY_WINDOW_SHARE=0: none): {}; host lists never \
+         that holds them since the start (VICTORY_WINDOW_SHARE=0: none): {}; since the start {} asks \
+         took a longer window from their start instead of {:.0} MB of their own, and {} shorter windows \
+         ({:.0} MB) went when a longer one was made (VICTORY_WINDOW_REUSE); host lists never \
          reset since they were made: {}",
         mb(copies[3]),
         mb(crate::shadow::window_cover()),
         crate::shadow::WINDOWS_SHARED.load(std::sync::atomic::Ordering::Relaxed),
+        reused[0],
+        mb(reused[1]),
+        reused[2],
+        mb(reused[3]),
         lists[3],
     );
     if memory_categories() {

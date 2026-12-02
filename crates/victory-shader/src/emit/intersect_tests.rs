@@ -643,6 +643,18 @@ fn the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
 }
 
 #[test]
+fn a_box_node_across_two_pages_of_title_memory_matches_the_reference_on_the_card() {
+    // The first node of the scene is a 128-byte box node; here it starts in
+    // the last 64 bytes of a 64 KiB page, so its second half is looked up
+    // again (`bvh_second_words`), while the other box nodes read it through
+    // the first half's copy.
+    let base = 0x12_3456_f7c0u64;
+    assert_eq!((base + u64::from(NODES)) & 0xffff, 0x1_0000 - 64);
+    let _memory = Memory::at(base);
+    run(true, WHOLE, base + u64::from(NODES), true);
+}
+
+#[test]
 fn a_descriptor_of_numbers_is_title_memory_read_through_the_directory() {
     for wide in [true, false] {
         let native = native(&program(wide, WHOLE));

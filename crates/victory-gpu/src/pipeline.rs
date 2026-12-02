@@ -9,9 +9,10 @@
 //! containers are shared by content hash and translated once, on first
 //! use (decision 0003).
 //!
-//! shortcut: only vertex plus pixel pipelines from streams and compute
-//! pipelines get host pipelines; mesh, tessellation and geometry stages,
-//! and the plain graphics description, keep their containers only. The 32-byte
+//! shortcut: only vertex (or mesh) plus pixel pipelines from streams, with
+//! a geometry stage or not, and compute pipelines get host pipelines;
+//! tessellation stages and the plain graphics description keep their
+//! containers only. The 32-byte
 //! packet after the header stays zero: titles only copy it inline, which
 //! our null command-list limits keep from running.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -67,6 +68,13 @@ pub(crate) struct Shader {
     /// Its part in the light probe (`crate::lightprobe`).
     #[cfg(windows)]
     pub(crate) probe: Option<crate::lightprobe::Role>,
+    /// Its part in the title's UI composite, before which frame generation
+    /// takes the HUD-less picture (`crate::framegen::ui_part`).
+    #[cfg(windows)]
+    pub(crate) ui_part: Option<crate::framegen::UiPart>,
+    /// Whether its draws are watched (`crate::watchdraw`).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    pub(crate) watched: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -121,6 +129,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
+                #[cfg(windows)]
+                ui_part: crate::framegen::ui_part(stage, bytes),
+                #[cfg(all(windows, feature = "diagnostics"))]
+                watched: crate::watchdraw::watched(bytes, stage, &full.to_hex()[..16]),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })
@@ -193,6 +205,40 @@ impl Shader {
     }
 }
 
+#[cfg(all(windows, feature = "diagnostics"))]
+impl Shader {
+    /// The program's name in its container (`CS_Name_1234abcd_Wrapped`
+    /// without the hash and the end), or `unnamed` (as the replayer's
+    /// `names.txt` names it).
+    pub(crate) fn program_name(&self) -> String {
+        program_name(&self.container)
+    }
+}
+
+/// [`Shader::program_name`] of `container`.
+#[cfg(any(test, all(windows, feature = "diagnostics")))]
+fn program_name(container: &[u8]) -> String {
+    for run in container.split(|b| !(b.is_ascii_alphanumeric() || *b == b'_')) {
+        if run.len() > 8 && run.ends_with(b"_Wrapped") {
+            let text = String::from_utf8_lossy(&run[..run.len() - 8]).into_owned();
+            // (The 8 hexadecimal digits before the end are a hash.)
+            return match text.rsplit_once('_') {
+                Some((name, hash)) if hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => name.to_owned(),
+                _ => text,
+            };
+        }
+    }
+    "unnamed".to_owned()
+}
+
+#[cfg(test)]
+#[test]
+fn program_names_come_from_the_container() {
+    assert_eq!(program_name(b"..\0MS_TreeLeaves_1234abcd_Wrapped\0.."), "MS_TreeLeaves");
+    assert_eq!(program_name(b"PS_Odd_xyz_Wrapped"), "PS_Odd_xyz");
+    assert_eq!(program_name(b"nothing here"), "unnamed");
+}
+
 #[cfg(windows)]
 impl Shader {
     /// A shader of ours, not the title's, already translated: the pull vertex shader of an
@@ -214,6 +260,9 @@ impl Shader {
             container: Vec::new(),
             ambient: None,
             probe: None,
+            ui_part: None,
+            #[cfg(feature = "diagnostics")]
+            watched: false,
             translated: OnceLock::from(Some(t)),
         })
     }
@@ -249,7 +298,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         .find(|p| {
             matches!(
                 p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
+                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs | HwStage::Gs
             )
         })
         .map(|p| p.used)
@@ -470,7 +519,9 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    // Looked at first: every SetPipelineState of all the list threads comes
+    // here, and a swap would write the pipeline's line each time.
+    if p.bound.load(std::sync::atomic::Ordering::Relaxed) || p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let frame = crate::frame::current();
@@ -908,7 +959,12 @@ pub(crate) struct StreamDesc {
 
 /// A subobject type's size (type included), and the stage it is if it is a
 /// shader. The console numbers amplification and mesh shaders 23 and 24
-/// (PC: 24 and 25); its own types from 25 on are not sized yet.
+/// (PC: 24 and 25); its own types 25 to 29 (pixel shader options, depth
+/// stencil options, graphics shader limits, tessellation parameters,
+/// compute shader limits; sized from the GDK's gen9 header, data at +4)
+/// are skipped: hardware hints, except the depth stencil options' back face
+/// stencil masks and references, not taken yet. 100 to 102 (depth stencil
+/// 2, rasterizer 1 and 2) have no sizes in the header.
 fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
     let stage = |name| Some((24, Some(name)));
     match kind {
@@ -930,6 +986,10 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
         21 => Some((64, None)),
         22 => Some((32, None)),
         9 | 13 | 14 | 16 | 18 | 20 => Some((8, None)),
+        25 => Some((40, None)),
+        26 | 29 => Some((32, None)),
+        27 => Some((64, None)),
+        28 => Some((16, None)),
         _ => None,
     }
 }
@@ -1018,6 +1078,18 @@ pub(crate) fn trim_library() {
     library::trim();
 }
 
+/// For the overlay: host pipelines made, loaded and started early since the
+/// start, and the early list's length; and by where they came from (count,
+/// us in all, longest us).
+#[cfg(windows)]
+pub(crate) fn library_counts() -> ([u64; 4], [[u64; 3]; 4]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        [library::MADE.load(Relaxed), library::LOADED.load(Relaxed), library::EARLY.load(Relaxed), library::EARLY_LISTED.load(Relaxed)],
+        library::PATHS.each_ref().map(|p| p.each_ref().map(|v| v.load(Relaxed))),
+    )
+}
+
 /// The pipeline library's part of the report when the host device is
 /// removed (`library::removal_note`).
 #[cfg(windows)]
@@ -1041,6 +1113,16 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    /// The console's own subobjects (type then 4-byte aligned data, padded
+    /// to 8) are stepped over instead of ending the stream.
+    #[test]
+    fn console_subobjects_have_sizes() {
+        for (kind, size) in [(25, 40), (26, 32), (27, 64), (28, 16), (29, 32)] {
+            assert_eq!(super::subobject(kind), Some((size, None)), "type {kind}");
+        }
+        assert_eq!(super::subobject(100), None);
+    }
+
     #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {

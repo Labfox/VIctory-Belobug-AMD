@@ -448,8 +448,32 @@ pub extern "system" fn sendto(
     if !to.is_null() && !stream(s) && !reachable("network datagram blocked", to, to_len) {
         return SOCKET_ERROR;
     }
+    super::xmem::before_kernel_read(buf as usize, len.max(0) as usize);
     host!("ws2_32.dll", "sendto": extern "system" fn(Socket, *const u8, i32, i32, *const u8, i32) -> i32)(
         s, buf, len, flags, to, to_len,
+    )
+}
+
+// Sends and receives on sockets `connect` and `bind` vetted: the kernel reads
+// and writes the title's buffer, which streamed pages of it have to be mapped
+// for (`xmem::soft`); nothing else is different from the host's.
+
+pub extern "system" fn send(s: Socket, buf: *const u8, len: i32, flags: i32) -> i32 {
+    super::xmem::before_kernel_read(buf as usize, len.max(0) as usize);
+    host!("ws2_32.dll", "send": extern "system" fn(Socket, *const u8, i32, i32) -> i32)(s, buf, len, flags)
+}
+
+pub extern "system" fn recv(s: Socket, buf: *mut u8, len: i32, flags: i32) -> i32 {
+    super::xmem::before_kernel_write(buf as usize, len.max(0) as usize);
+    let _writing = victory_gpu::kernel_writing(buf as usize, len.max(0) as usize);
+    host!("ws2_32.dll", "recv": extern "system" fn(Socket, *mut u8, i32, i32) -> i32)(s, buf, len, flags)
+}
+
+pub extern "system" fn recvfrom(s: Socket, buf: *mut u8, len: i32, flags: i32, from: *mut u8, from_len: *mut i32) -> i32 {
+    super::xmem::before_kernel_write(buf as usize, len.max(0) as usize);
+    let _writing = victory_gpu::kernel_writing(buf as usize, len.max(0) as usize);
+    host!("ws2_32.dll", "recvfrom": extern "system" fn(Socket, *mut u8, i32, i32, *mut u8, *mut i32) -> i32)(
+        s, buf, len, flags, from, from_len,
     )
 }
 
@@ -852,6 +876,9 @@ pub(crate) fn module() -> HleModule {
             hle_export!(WSAJoinLeaf),
             hle_export!(WSAIoctl),
             hle_export!(sendto),
+            hle_export!(send),
+            hle_export!(recv),
+            hle_export!(recvfrom),
             hle_export!(WSASendTo),
             hle_export!(WSASendMsg),
             hle_export!(bind),
@@ -877,6 +904,9 @@ pub(crate) fn module() -> HleModule {
             hle_export!(WinHttpGetProxySettingsEx),
             ordinal("#2", bind as *const () as usize),
             ordinal("#4", connect as *const () as usize),
+            ordinal("#16", recv as *const () as usize),
+            ordinal("#17", recvfrom as *const () as usize),
+            ordinal("#19", send as *const () as usize),
             ordinal("#20", sendto as *const () as usize),
             ordinal("#51", gethostbyaddr as *const () as usize),
             ordinal("#52", gethostbyname as *const () as usize),

@@ -105,6 +105,12 @@ fn build_valu_cs(body: &[u32]) -> HostShader {
 /// [`build_valu_cs`] with `threads` threads in x (thread index in `v0`
 /// on entry, before `body`) and `lds_bytes` of LDS (a multiple of 512).
 fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
+    build_cs_with(body, threads, lds_bytes, &[])
+}
+
+/// [`build_cs`] with more resources in the table after the result's UAV
+/// (`more`: their used-resource entries; `body` loads their descriptors).
+pub(super) fn build_cs_with(body: &[u32], threads: u32, lds_bytes: u32, more: &[UsedResource]) -> HostShader {
     let mut words = Vec::new();
     // s[4:5] = descriptor table address (heap index 0 -> byte offset 0).
     words.push(s_mov_b32(5, 0x80)); // inline constant 0
@@ -150,7 +156,10 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
             dwords: 4,
             user_data: 4,
             slot: 1,
-        }],
+        }]
+        .into_iter()
+        .chain(more.iter().copied())
+        .collect(),
         io: StageIo::Cs(ComputeIo {
             rsrc2: (5 << 1) | ((lds_bytes / 512) << 15), // 5 user SGPRs: s0..s4
             threads: [threads, 1, 1],
@@ -1163,6 +1172,37 @@ fn v_cvt_u16_and_i16_f16_saturate() {
                 "{backend}: {what}({:#06x}) = {got:#010x}, want {want:#06x}",
                 cases[i].0,
             );
+        });
+    }
+}
+
+/// Past the 32-bit range (+inf included) the conversions give the range's
+/// top, 0xffffffff and 0x7fffffff (RDNA2 ISA: out-of-range values
+/// saturate), not the largest float below it converted (0xffffff00,
+/// 0x7fffff80; found by `isa_tests`).
+#[test]
+fn v_cvt_u32_and_i32_f32_saturate_to_the_top() {
+    let cases: &[(f32, u32, u32)] = &[
+        // (input, u32 result, i32 result)
+        (4_294_967_040.0, 0xFFFF_FF00, 0x7FFF_FFFF),
+        (4_294_967_296.0, 0xFFFF_FFFF, 0x7FFF_FFFF),
+        (2_147_483_520.0, 0x7FFF_FF80, 0x7FFF_FF80),
+        (2_147_483_648.0, 0x8000_0000, 0x7FFF_FFFF),
+        (3.0e38, 0xFFFF_FFFF, 0x7FFF_FFFF),
+        (f32::INFINITY, 0xFFFF_FFFF, 0x7FFF_FFFF),
+        (f32::NEG_INFINITY, 0, 0x8000_0000),
+        (-2_147_483_648.0, 0, 0x8000_0000),
+        (-3.0e38, 0, 0x8000_0000),
+        (f32::NAN, 0, 0),
+        (-1.5, 0, 0xFFFF_FFFF),
+        (1.5, 1, 1),
+    ];
+    for (op, what, pick) in [(0x007u16, "v_cvt_u32_f32", 0usize), (0x008, "v_cvt_i32_f32", 1)] {
+        let shader = build_valu_cs(&[vop1(op, 0, vgpr(1))]);
+        let inputs: Vec<[u32; 4]> = cases.iter().map(|c| [c.0.to_bits(), 0, 0, 0]).collect();
+        run_cases(&shader, &inputs, |backend, i, _, got| {
+            let want = if pick == 0 { cases[i].1 } else { cases[i].2 };
+            assert_eq!(got, want, "{backend}: {what}({}) = {got:#010x}, want {want:#010x}", cases[i].0);
         });
     }
 }
@@ -2245,4 +2285,104 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
             assert!(same, "{name} of {:?}: {x} ({was:#x}), now {y} ({is:#x})", case.map(f32::from_bits));
         }
     }
+}
+
+/// `s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), mode`: the rounding of
+/// 16-bit float results, as the console compiler writes it.
+const fn set_f16_round(mode: u32) -> [u32; 2] {
+    [0xBA80_0881, mode]
+}
+
+/// 16-bit results round as the console's MODE register says: toward zero
+/// after the title's `s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), 3`
+/// (an overflow gives the largest half, not an infinity), to nearest
+/// before it and after it is set back to 0. Exact with
+/// `VICTORY_F16_NEAREST=1`; by default the host's conversion, which
+/// rounds toward zero on AMD, NVIDIA and WARP (here: the default form
+/// gives the toward-zero results everywhere).
+#[test]
+fn f16_results_round_as_the_mode_register_says() {
+    use super::lower::{TEST_F16_MODE, TEST_F16_NEAREST};
+    let cvt = vop1(0x0a, 0, sgpr(0)); // v_cvt_f16_f32 v0, s0
+    let [a, b] = set_f16_round(3);
+    let [c, d] = set_f16_round(0);
+    let programs: [(&str, Vec<u32>, bool); 3] = [
+        ("default mode", vec![cvt], false),
+        ("toward zero", vec![a, b, cvt], true),
+        ("toward zero, then back", vec![a, b, c, d, cvt], false),
+    ];
+    // (input, to nearest, toward zero)
+    let cases = [
+        (70000.0f32, 0x7C00u32, 0x7BFFu32),
+        (-70000.0, 0xFC00, 0xFBFF),
+        (65519.0, 0x7BFF, 0x7BFF),
+        (1.0009, 0x3C01, 0x3C00),
+        (-1.0009, 0xBC01, 0xBC00),
+        (f32::INFINITY, 0x7C00, 0x7C00),
+        (0.5, 0x3800, 0x3800),
+    ];
+    let inputs = cases.map(|(x, _, _)| [x.to_bits(), 0, 0, 0]);
+    for (name, words, rtz) in programs {
+        for (nearest, mode) in [(true, true), (true, false), (false, true)] {
+            TEST_F16_NEAREST.set(Some(nearest));
+            TEST_F16_MODE.set(Some(mode));
+            let shader = build_valu_cs(&words);
+            TEST_F16_NEAREST.set(None);
+            TEST_F16_MODE.set(None);
+            run_cases(&shader, &inputs, |backend, i, _, got| {
+                let (x, rne, rz) = cases[i];
+                // Without the exact form: the host's conversion, toward zero.
+                let want = if !nearest || rtz && mode { rz } else { rne };
+                assert_eq!(
+                    got & 0xFFFF,
+                    want,
+                    "{backend}, {name}, nearest {nearest}, mode {mode}: {x}"
+                );
+            });
+        }
+    }
+}
+
+/// The MODE field before the last instruction of `words` (then `s_endpgm`).
+fn f16_round_at_end(words: &[u32]) -> Option<u8> {
+    let mut code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    code.extend(S_ENDPGM.to_le_bytes());
+    let p = ir::build(&code, false, 4).expect("ir::build");
+    let modes = super::lower::f16_round_modes(&p);
+    // The block that holds the program's last instruction before s_endpgm.
+    let last = words.len() - 1;
+    let at = (last * 4) as usize;
+    p.blocks
+        .iter()
+        .zip(&modes)
+        .find_map(|(b, m)| {
+            b.insts.iter().position(|i| i.machine.offset == at).map(|k| m[k])
+        })
+        .expect("the instruction")
+}
+
+#[test]
+fn the_f16_rounding_mode_follows_paths() {
+    let [a, b] = set_f16_round(3);
+    let [c, d] = set_f16_round(0);
+    let cvt = vop1(0x0a, 0, sgpr(0));
+    assert_eq!(f16_round_at_end(&[cvt]), Some(0), "the default");
+    assert_eq!(f16_round_at_end(&[a, b, cvt]), Some(3));
+    assert_eq!(f16_round_at_end(&[a, b, c, d, cvt]), Some(0));
+    // Set on one path only: unknown at the join.
+    assert_eq!(
+        f16_round_at_end(&[0xBF06_0100, 0xBF85_0002, a, b, cvt]),
+        None,
+        "one path"
+    );
+    // Set on both paths alike: known.
+    assert_eq!(
+        f16_round_at_end(&[a, b, 0xBF06_0100, 0xBF85_0002, a, b, cvt]),
+        Some(3),
+        "both paths"
+    );
+    // Another field of MODE (the f32 rounding, bits 0-1) leaves it.
+    assert_eq!(f16_round_at_end(&[a, b, 0xBA80_0801, 0, cvt]), Some(3), "f32 field");
+    // s_round_mode 0xC: f16 toward zero.
+    assert_eq!(f16_round_at_end(&[0xBFA4_000C, cvt]), Some(3), "s_round_mode");
 }

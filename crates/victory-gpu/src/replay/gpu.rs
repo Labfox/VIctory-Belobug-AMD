@@ -434,6 +434,121 @@ pub(super) fn adapter(device: &ID3D12Device) -> (String, u32, u32) {
     }
 }
 
+/// What the system's device-removed data says of a lost card: the faulting
+/// address and the allocations there (by the names given with `SetName`),
+/// and each list that did not finish: how far it got and the operations
+/// around the first it had not finished. Without such data (it is on only
+/// when asked for before the device was made), what is missing.
+pub(super) fn removal_data(device: &ID3D12Device) -> String {
+    use std::fmt::Write as _;
+    let Ok(dred) = device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
+        return String::new();
+    };
+    let mut text = String::new();
+    let name = |w: windows::core::PCWSTR, a: windows::core::PCSTR| -> String {
+        // SAFETY: the runtime's own strings, null or ended with a zero.
+        unsafe {
+            if !w.is_null() {
+                return w.to_string().unwrap_or_default();
+            }
+            if !a.is_null() {
+                return a.to_string().unwrap_or_default();
+            }
+        }
+        "unnamed".to_owned()
+    };
+    // SAFETY: the outputs are the runtime's, valid while the device lives;
+    // nodes are walked as linked, histories have their counts.
+    unsafe {
+        match dred.GetPageFaultAllocationOutput1() {
+            Ok(fault) if fault.PageFaultVA != 0 => {
+                let _ = write!(text, "; page fault at {:#x}", fault.PageFaultVA);
+                for (what, head) in [
+                    ("inside", fault.pHeadExistingAllocationNode),
+                    ("inside freed", fault.pHeadRecentFreedAllocationNode),
+                ] {
+                    let mut names = Vec::new();
+                    let mut node = head;
+                    while let Some(n) = node.as_ref()
+                        && names.len() < 12
+                    {
+                        names.push(format!(
+                            "{} (type {})",
+                            name(n.ObjectNameW, windows::core::PCSTR(n.ObjectNameA)),
+                            n.AllocationType.0
+                        ));
+                        node = n.pNext;
+                    }
+                    if !names.is_empty() {
+                        let _ = write!(text, "; {what} {names:?}");
+                    }
+                }
+            }
+            Ok(_) => text.push_str("; no page fault"),
+            Err(e) => {
+                let _ = write!(text, "; no page fault data ({e})");
+            }
+        }
+        let crumbs = match dred.GetAutoBreadcrumbsOutput() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = write!(text, "; no breadcrumbs ({e})");
+                return text;
+            }
+        };
+        let mut node = crumbs.pHeadAutoBreadcrumbNode;
+        let mut lists = 0;
+        while let Some(p) = node.as_ref() {
+            lists += 1;
+            let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
+            if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
+                let history = std::slice::from_raw_parts(p.pCommandHistory, p.BreadcrumbCount as usize);
+                let around: Vec<String> = (done.saturating_sub(3)..(done + 4).min(p.BreadcrumbCount))
+                    .map(|i| {
+                        let mark = if i == done { "*" } else { "" };
+                        format!("{mark}{i}:{}", op_name(history[i as usize]))
+                    })
+                    .collect();
+                let _ = write!(
+                    text,
+                    "; list \"{}\" stopped at {done} of {} ({})",
+                    name(p.pCommandListDebugNameW, windows::core::PCSTR(p.pCommandListDebugNameA)),
+                    p.BreadcrumbCount,
+                    around.join(" ")
+                );
+            }
+            node = p.pNext;
+        }
+        let _ = write!(text, "; {lists} lists had breadcrumbs");
+    }
+    text
+}
+
+/// A breadcrumb operation's name.
+fn op_name(op: D3D12_AUTO_BREADCRUMB_OP) -> String {
+    let name = match op {
+        D3D12_AUTO_BREADCRUMB_OP_SETMARKER => "marker",
+        D3D12_AUTO_BREADCRUMB_OP_DRAWINSTANCED => "draw",
+        D3D12_AUTO_BREADCRUMB_OP_DRAWINDEXEDINSTANCED => "draw indexed",
+        D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT => "indirect",
+        D3D12_AUTO_BREADCRUMB_OP_DISPATCH => "dispatch",
+        D3D12_AUTO_BREADCRUMB_OP_COPYBUFFERREGION => "copy buffer",
+        D3D12_AUTO_BREADCRUMB_OP_COPYTEXTUREREGION => "copy texture",
+        D3D12_AUTO_BREADCRUMB_OP_COPYRESOURCE => "copy resource",
+        D3D12_AUTO_BREADCRUMB_OP_RESOLVESUBRESOURCE => "resolve",
+        D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW => "clear target",
+        D3D12_AUTO_BREADCRUMB_OP_CLEARUNORDEREDACCESSVIEW => "clear uav",
+        D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW => "clear depth",
+        D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER => "barrier",
+        D3D12_AUTO_BREADCRUMB_OP_RESOLVEQUERYDATA => "resolve query",
+        D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH => "dispatch mesh",
+        D3D12_AUTO_BREADCRUMB_OP_WRITEBUFFERIMMEDIATE => "write immediate",
+        D3D12_AUTO_BREADCRUMB_OP_BARRIER => "enhanced barrier",
+        _ => return format!("op {}", op.0),
+    };
+    name.to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

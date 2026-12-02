@@ -97,6 +97,8 @@ struct Adopted {
     slots: &'static [AtomicU8],
     chunks: &'static [AtomicU8],
     writers: &'static [AtomicUsize],
+    /// The frame each 64 KiB block last faulted in (0: never).
+    stamps: &'static [AtomicU64],
 }
 
 static ADOPTED: std::sync::RwLock<Option<Adopted>> = std::sync::RwLock::new(None);
@@ -120,12 +122,13 @@ fn adopt_now(start: u64, count: u32) -> bool {
     let slots = leak(count);
     let chunks = leak(count.div_ceil(CHUNK));
     let writers: &'static [AtomicUsize] = Box::leak((0..(count * 32).div_ceil(1 << 16)).map(|_| AtomicUsize::new(0)).collect());
+    let stamps: &'static [AtomicU64] = Box::leak((0..(count * 32).div_ceil(1 << 16)).map(|_| AtomicU64::new(0)).collect());
     MARKS.slots.store(slots.as_ptr().cast_mut(), Release);
     MARKS.chunks.store(chunks.as_ptr().cast_mut(), Release);
     MARKS.start.store(start, Release);
     // Last: a store that sees a length sees the rest.
     MARKS.len.store(count as u64 * 32, Release);
-    *adopted = Some(Adopted { start, count, slots, chunks, writers });
+    *adopted = Some(Adopted { start, count, slots, chunks, writers, stamps });
     tracing::info!(
         start = format_args!("{start:#x}"),
         count,
@@ -220,6 +223,9 @@ pub(crate) fn faulted(at: usize, rip: usize) {
         let off = (at as u64).wrapping_sub(a.start);
         if let Some(w) = a.writers.get((off >> 16) as usize) {
             w.store(rip, Relaxed);
+        }
+        if let Some(s) = a.stamps.get((off >> 16) as usize) {
+            s.store(crate::frame::current().max(1), Relaxed);
         }
     }
 }
@@ -426,6 +432,8 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
     }
     let n = MISSED_ALL.fetch_add(1, Relaxed);
     let rip = a.writers.get(((handle - a.start) >> 16) as usize).map_or(0, |w| w.load(Relaxed));
+    let stamp = a.stamps.get(((handle - a.start) >> 16) as usize).map_or(0, |s| s.load(Relaxed));
+    AGES[age_bucket(stamp, crate::frame::current())].fetch_add(1, Relaxed);
     let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
     let writer = if rip >= base && rip < base + size { format!("title+{:#x}", rip - base) } else if rip != 0 { format!("{rip:#x} (not the title's)") } else { "not known (no fault on its block)".into() };
     {
@@ -439,6 +447,29 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
             %writer,
             "renderer port 2: a view record in the title's heap that no store told of (found by the fallback; made now)"
         );
+    }
+}
+
+/// Since the last line: the view records no mark told of, by how many
+/// frames before the fallback found them their 64 KiB block last faulted
+/// (an upper bound of how long the slot showed its old view: a block faults
+/// at its first write once its guard is set again): 0, 1, 2-3, 4-7, 8-15,
+/// 16 or more, not known (no fault seen on the block).
+static AGES: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// [`AGES`]'s bucket of a record found at frame `now` in a block that last
+/// faulted at frame `stamp` (0: never).
+fn age_bucket(stamp: u64, now: u64) -> usize {
+    if stamp == 0 {
+        return 6;
+    }
+    match now.saturating_sub(stamp) {
+        0 => 0,
+        1 => 1,
+        2..=3 => 2,
+        4..=7 => 3,
+        8..=15 => 4,
+        _ => 5,
     }
 }
 
@@ -545,6 +576,8 @@ pub(crate) fn line(frames: f64) {
     let ours = MARKED_BY_US.swap(0, Relaxed);
     let [pages, missed, other, pending, check_ns, tabled] = [0, 1, 2, 3, 4, 5].map(|i| CHECKED[i].swap(0, Relaxed));
     let copies = [0, 1].map(|i| COPIES[i].swap(0, Relaxed));
+    let ages = AGES.each_ref().map(|a| a.swap(0, Relaxed));
+    let tails = crate::descriptor::host::take_record_tails();
     ALL[0].fetch_add(taken, Relaxed);
     ALL[1].fetch_add(ours, Relaxed);
     ALL[2].fetch_add(pages, Relaxed);
@@ -561,7 +594,8 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "renderer port 2 (VICTORY_PORT_DESCRIPTORS=1) per frame: {:.0} slots told (of them {:.0} marked by our calls, the rest by the title's {} patched stores) in {:.1} takings, {:.3} ms taking; \
          of the title's memcpy/memmove calls into the heap {:.0}, {:.0} records they marked; fallback: {:.1} pages looked at whole, {:.2} view records no store told of ({:.2} of them of draws' tables), {:.0} other records changed, {:.1} told and not taken yet, {:.2} ms; \
-         since the start: {} slots told ({} by our calls), {} pages looked at, {} view records missed; their writers: {}",
+         {:.0} slots changed only behind their record, left as they were (VICTORY_RECORD_TAILS); \
+         the records no store told of, by frames since their block last faulted (at most so long shown stale: 0, 1, 2-3, 4-7, 8-15, 16+, not known): {:?}; since the start: {} slots told ({} by our calls), {} pages looked at, {} view records missed; their writers: {}",
         taken as f64 / frames,
         ours as f64 / frames,
         IMAGE[2].load(Relaxed),
@@ -575,6 +609,8 @@ pub(crate) fn line(frames: f64) {
         other as f64 / frames,
         pending as f64 / frames,
         check_ns as f64 / 1e6 / frames,
+        tails as f64 / frames,
+        ages,
         ALL[0].load(Relaxed),
         ALL[1].load(Relaxed),
         ALL[2].load(Relaxed),

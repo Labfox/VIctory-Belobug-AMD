@@ -32,8 +32,9 @@ const TOKEN_ON_TIMEOUT: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
 
 /// `VICTORY_FRAME_INTERVAL_MS`: the interval asked for in place of the
-/// title's (zero: no wait). Read once.
-fn asked() -> Option<Duration> {
+/// title's (zero: no wait). Read once; the overlay's menu changes it after
+/// ([`ours`], [`interval_changed`]).
+pub(crate) fn asked() -> Option<Duration> {
     static ASKED: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
         let spec = std::env::var("VICTORY_FRAME_INTERVAL_MS").ok()?;
@@ -81,9 +82,28 @@ pub(crate) extern "system" fn set_interval(
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    let interval = asked().unwrap_or(asked_by_title);
+    TITLE_INTERVAL_US.store(asked_by_title.as_micros() as u64, Ordering::Relaxed);
+    let interval = ours().unwrap_or(asked_by_title);
     tracing::info!(?interval, title = ?asked_by_title, "frame interval");
-    // A new interval starts from now, after the last tick handed out.
+    restart(interval);
+    S_OK
+}
+
+/// The interval the title set last (us; 0: none yet).
+static TITLE_INTERVAL_US: AtomicU64 = AtomicU64::new(0);
+
+/// Our interval in place of the title's, as the menu has it now
+/// (`crate::live::FRAME_INTERVAL_*`, from `VICTORY_FRAME_INTERVAL_MS`).
+fn ours() -> Option<Duration> {
+    if !crate::live::FRAME_INTERVAL_SET.get() {
+        return None;
+    }
+    let ms = f64::from(crate::live::FRAME_INTERVAL_MS.get());
+    (ms.is_finite() && (0.0..=1000.0).contains(&ms)).then(|| Duration::from_nanos((ms * 1e6).round() as u64))
+}
+
+/// A new interval from now, after the last tick handed out.
+fn restart(interval: Duration) {
     let first = LAST
         .iter()
         .map(|t| t.load(Ordering::Relaxed))
@@ -94,7 +114,34 @@ pub(crate) extern "system" fn set_interval(
         interval,
         first,
     });
-    S_OK
+}
+
+/// The menu changed our interval: the clock ticks at it (or at the title's
+/// again) from now.
+pub(crate) fn interval_changed() {
+    let title = match TITLE_INTERVAL_US.load(Ordering::Relaxed) {
+        0 => SIXTIETH,
+        us => Duration::from_micros(us),
+    };
+    let interval = ours().unwrap_or(title);
+    tracing::info!(?interval, ?title, "frame interval (the overlay's menu)");
+    restart(interval);
+    // (The title's own rate is 30.)
+    let ms = ours().map_or(1000.0 / 30.0, |d| d.as_secs_f64() * 1000.0);
+    crate::overlay::frame_interval(ms);
+    if crate::live::FRAME_INTERVAL_SET.get() {
+        crate::overlay::save("frame_interval_ms", &format!("{:.3}", crate::live::FRAME_INTERVAL_MS.get()));
+    }
+}
+
+/// The interval the clock ticks at now, and the title's (`None`: not set yet).
+pub(crate) fn intervals() -> (Option<Duration>, Option<Duration>) {
+    let now = clock().as_ref().map(|c| c.interval);
+    let title = match TITLE_INTERVAL_US.load(Ordering::Relaxed) {
+        0 => None,
+        us => Some(Duration::from_micros(us)),
+    };
+    (now, title)
 }
 
 /// Device method: events are scheduled at every tick.
@@ -134,7 +181,7 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: asked().unwrap_or(SIXTIETH),
+        interval: ours().unwrap_or(SIXTIETH),
         first: 0,
     });
     if c.interval.is_zero() {
@@ -166,6 +213,10 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     let origin = kind == ORIGIN;
+    // A change of the title's settings the overlay's menu asked for may be
+    // taken here, on the title's thread (one load while none waits).
+    #[cfg(windows)]
+    crate::overlay::feed::title_thread_point();
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A blocking wait for an event that has happened since the last wait

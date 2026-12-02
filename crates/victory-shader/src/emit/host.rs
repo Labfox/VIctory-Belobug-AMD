@@ -576,6 +576,24 @@ impl Host {
         pso.map_err(err)
     }
 
+    /// A graphics pipeline around a translated geometry shader: a vertex
+    /// shader of ours that feeds its inputs ([`stub_vs`]), then `gs`, then
+    /// `ps` (user data of the three stages: root parameters 0, 1, 2).
+    pub fn geometry_pipeline(
+        &self,
+        gs: &HostShader,
+        ps: &HostShader,
+    ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+        let vs = stub_vs(gs)?;
+        let root = self.root_signature_for(&[
+            (&vs, D3D12_SHADER_VISIBILITY_VERTEX),
+            (gs, D3D12_SHADER_VISIBILITY_GEOMETRY),
+            (ps, D3D12_SHADER_VISIBILITY_PIXEL),
+        ])?;
+        let pso = self.pipeline_with_gs(&root, &vs.dxil, Some(&gs.dxil), &ps.dxil)?;
+        Ok((root, pso))
+    }
+
     /// A mesh pipeline from a mesh and a pixel shader (user data of the mesh
     /// stage is root parameter 0, the pixel stage's 1).
     pub fn mesh_pipeline(
@@ -1169,6 +1187,12 @@ pub enum View<'a> {
     Texture(u32, u32, &'a [[f32; 4]]),
     /// An RGBA32F cube SRV (face size, mip count, texels in D3D subresource order).
     Cube(u32, u16, &'a [[f32; 4]]),
+    /// An RGBA32F cube array SRV of one level (face size, cubes, texels in
+    /// D3D subresource order: cube 0's six faces first).
+    CubeArray(u32, u32, &'a [[f32; 4]]),
+    /// A square RGBA32F 2D texture SRV with levels (size, mip count, texels
+    /// level by level).
+    Mipped(u32, u16, &'a [[f32; 4]]),
     /// A raw buffer UAV of this many dwords, zeroed.
     RawUav(u32),
     /// An RGBA32F texture UAV (width, height), zeroed.
@@ -1177,6 +1201,9 @@ pub enum View<'a> {
     UintTextureUav(u32, u32),
     /// A typed RGBA16F buffer UAV of this many elements, zeroed.
     HalfUav(u32),
+    /// A typed buffer UAV in `format`, elements of `bytes` bytes, holding
+    /// `data` (read back after the dispatch as the others are).
+    TypedUav { data: &'a [u32], format: DXGI_FORMAT, bytes: u32 },
     /// A constant buffer of these dwords.
     Cbv(&'a [u32]),
     /// A buffer SRV over these dwords.
@@ -1342,10 +1369,12 @@ impl Host {
                 let mut at = views.GetCPUDescriptorHandleForHeapStart();
                 at.ptr += i * view_size;
                 match *v {
-                    View::Texture(..) | View::Cube(..) => {
+                    View::Texture(..) | View::Cube(..) | View::CubeArray(..) | View::Mipped(..) => {
                         let (w, h, mut texels, faces, mips) = match *v {
                             View::Texture(w, h, t) => (w, h, t, 1, 1),
                             View::Cube(n, mips, t) => (n, n, t, 6, mips),
+                            View::CubeArray(n, cubes, t) => (n, n, t, 6 * cubes, 1),
+                            View::Mipped(n, mips, t) => (n, n, t, 1, mips),
                             _ => unreachable!(),
                         };
                         let mut desc = texture(w, h, D3D12_RESOURCE_FLAG_NONE);
@@ -1406,9 +1435,24 @@ impl Host {
                                 },
                             },
                         };
+                        let cubes = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                                    MipLevels: 1,
+                                    NumCubes: faces / 6,
+                                    ..Default::default()
+                                },
+                            },
+                            ..cube
+                        };
                         dev.CreateShaderResourceView(
                             &tex,
-                            (faces == 6).then_some(&cube as *const _),
+                            if matches!(*v, View::CubeArray(..)) {
+                                Some(&cubes as *const _)
+                            } else {
+                                (faces == 6).then_some(&cube as *const _)
+                            },
                             at,
                         );
                         keep.push(tex);
@@ -1448,6 +1492,42 @@ impl Host {
                         let rb = make(
                             D3D12_HEAP_TYPE_READBACK,
                             &buffer(bytes, D3D12_RESOURCE_FLAG_NONE),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        uavs.push((b, None, n, rb));
+                    }
+                    View::TypedUav { data, format, bytes } => {
+                        // A typed buffer UAV over a copy of `data`, read
+                        // back whole after the dispatch.
+                        let n = data.len() as u32;
+                        let size = u64::from(n) * 4;
+                        let b = make(
+                            D3D12_HEAP_TYPE_DEFAULT,
+                            &buffer(size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )?;
+                        let source = upload(data)?;
+                        list.CopyBufferRegion(&b, 0, &source, 0, size);
+                        list.ResourceBarrier(&[transition(
+                            &b,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )]);
+                        keep.push(source);
+                        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                            Format: format,
+                            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                                Buffer: D3D12_BUFFER_UAV {
+                                    NumElements: n * 4 / bytes,
+                                    ..Default::default()
+                                },
+                            },
+                        };
+                        dev.CreateUnorderedAccessView(&b, None, Some(&desc), at);
+                        let rb = make(
+                            D3D12_HEAP_TYPE_READBACK,
+                            &buffer(size, D3D12_RESOURCE_FLAG_NONE),
                             D3D12_RESOURCE_STATE_COPY_DEST,
                         )?;
                         uavs.push((b, None, n, rb));

@@ -110,6 +110,7 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
+    let (ex_style, style) = borderless_style(parent, ex_style, style, width, height);
     let (x, y, width, height) = fit(parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
@@ -136,6 +137,7 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
+    let (ex_style, style) = borderless_style(parent, ex_style, style, width, height);
     let (x, y, width, height) = fit(parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
@@ -153,7 +155,19 @@ pub extern "system" fn CreateWindowExA(
 /// its proportions, and centred; what it shows is scaled to it (the swap
 /// chain stretches). `VICTORY_WINDOW_MAX=WIDTHxHEIGHT` applies a smaller
 /// limit without changing the title's render targets.
+///
+/// Borderless ([`borderless_window`]): the whole primary screen instead.
 fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+    if borderless_window(parent, width, height) {
+        // SAFETY: plain queries. The primary screen's top left is (0, 0).
+        let screen = unsafe {
+            (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN))
+        };
+        if screen.0 > 0 && screen.1 > 0 {
+            tracing::info!(width, height, screen = ?screen, "title window borderless over the primary screen (VICTORY_BORDERLESS)");
+            return (0, 0, screen.0, screen.1);
+        }
+    }
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
     let known =
@@ -168,6 +182,33 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
     let left = area.left + (area.right - area.left - w) / 2;
     let top = area.top + (area.bottom - area.top - h) / 2;
     (left, top, w, h)
+}
+
+/// Whether a window the title makes becomes borderless over the primary
+/// screen (`VICTORY_BORDERLESS=1`, [`victory_gpu::borderless`]): a top-level
+/// one of at least 1280x720, the size of its pictures (3840x2160).
+fn borderless_window(parent: HWND, width: i32, height: i32) -> bool {
+    victory_gpu::borderless() && is_picture_window(parent, width, height)
+}
+
+fn is_picture_window(parent: HWND, width: i32, height: i32) -> bool {
+    parent.is_null() && width >= 1280 && height >= 720
+}
+
+/// The title's styles, or for a borderless window ([`borderless_window`])
+/// a popup without a frame (that can still be minimized and closed from the
+/// taskbar).
+fn borderless_style(parent: HWND, ex_style: u32, style: u32, width: i32, height: i32) -> (u32, u32) {
+    if !borderless_window(parent, width, height) {
+        return (ex_style, style);
+    }
+    popup_styles(ex_style, style)
+}
+
+fn popup_styles(ex_style: u32, style: u32) -> (u32, u32) {
+    let edges = wm::WS_EX_DLGMODALFRAME | wm::WS_EX_WINDOWEDGE | wm::WS_EX_CLIENTEDGE | wm::WS_EX_STATICEDGE;
+    let kept = style & (wm::WS_VISIBLE | wm::WS_CLIPCHILDREN | wm::WS_CLIPSIBLINGS);
+    (ex_style & !edges, wm::WS_POPUP | wm::WS_SYSMENU | wm::WS_MINIMIZEBOX | kept)
 }
 
 fn parse_window_limit(value: &str) -> Option<(i32, i32)> {
@@ -246,6 +287,12 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // The overlay's keys (F1 menu, F3 HUD) and, while its menu is open, the
+    // keyboard and the mouse: the title sees none of them then.
+    #[cfg(windows)]
+    if let Some(answer) = victory_gpu::overlay::input::message(hwnd as isize, message, wparam, lparam) {
+        return answer;
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
@@ -502,6 +549,36 @@ mod tests {
             fit_into(&area, wm::CW_USEDEFAULT, 0),
             (wm::CW_USEDEFAULT, 0)
         );
+    }
+
+    /// The ultrawide case: the title's 3840x2160 on a 5120x2160 screen,
+    /// work area 5120x2112 (taskbar), keeps 16:9 in a window, a little
+    /// smaller than the picture.
+    #[test]
+    fn a_4k_window_on_an_ultrawide_screen_keeps_16_9() {
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 5120,
+            bottom: 2112,
+        };
+        assert_eq!(fit_into(&area, 3840, 2160), (3754, 2112));
+    }
+
+    /// Borderless: the title's own window loses its frame (but can still be
+    /// minimized and closed); small or child windows keep theirs.
+    #[test]
+    fn borderless_windows_are_popups_without_edges() {
+        let null = std::ptr::null_mut();
+        assert!(is_picture_window(null, 3840, 2160));
+        assert!(is_picture_window(null, 1280, 720));
+        assert!(!is_picture_window(null, 640, 480));
+        assert!(!is_picture_window(0x10 as HWND, 3840, 2160));
+        let overlapped = wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE | wm::WS_CLIPCHILDREN;
+        let (ex, style) = popup_styles(wm::WS_EX_WINDOWEDGE | wm::WS_EX_APPWINDOW, overlapped);
+        assert_eq!(ex, wm::WS_EX_APPWINDOW);
+        assert_eq!(style, wm::WS_POPUP | wm::WS_SYSMENU | wm::WS_MINIMIZEBOX | wm::WS_VISIBLE | wm::WS_CLIPCHILDREN);
+        assert_eq!(style & (wm::WS_CAPTION | wm::WS_THICKFRAME | wm::WS_MAXIMIZEBOX), 0);
     }
 
     #[test]

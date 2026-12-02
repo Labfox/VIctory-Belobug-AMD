@@ -29,10 +29,24 @@ const ALLOWED_NAMES: &[&str] = &[
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
-const EXCEPTIONS: &[(&str, &str)] = &[(
-    "crates/victory-formats/src/bcpack-tables.bin",
-    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
-)];
+const EXCEPTIONS: &[(&str, &str)] = &[
+    (
+        "crates/victory-formats/src/bcpack-tables.bin",
+        "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
+    ),
+    (
+        "bin/fidelityfx-2.4.0/amd_fidelityfx_loader_dx12.dll",
+        "AMD's signed FidelityFX SDK 2.4.0 redistributable (MIT), not from the game: the PC upscaler's loader (owner's decision, 2026-11-28)",
+    ),
+    (
+        "bin/fidelityfx-2.4.0/amd_fidelityfx_upscaler_dx12.dll",
+        "AMD's signed FidelityFX SDK 2.4.0 redistributable (MIT), not from the game: FSR 3.1 and 4 (owner's decision, 2026-11-28)",
+    ),
+    (
+        "bin/fidelityfx-2.4.0/amd_fidelityfx_framegeneration_dx12.dll",
+        "AMD's signed FidelityFX SDK 2.4.0 redistributable (MIT), not from the game: FSR frame generation (owner's decision, 2026-11-28)",
+    ),
+];
 
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[

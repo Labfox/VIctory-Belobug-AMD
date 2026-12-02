@@ -24,6 +24,68 @@ const TLS64_ADDRESS_OF_INDEX: usize = 16;
 const LOAD_LEN: usize = 9;
 const THUNK_SIZE: usize = 32;
 
+/// The TLS index the OS gave the title's image (0 before it is mapped, or
+/// when it got 0 and nothing was redirected): its thread-local block is
+/// `TLS array[index]` on every thread.
+static IMAGE_TLS_INDEX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// [`IMAGE_TLS_INDEX`]: where code of ours finds the title's thread-local
+/// block (the image's own `_tls_index` reads 0 once redirected).
+pub fn image_tls_index() -> u32 {
+    IMAGE_TLS_INDEX.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `c` starts with a TLS-array load this pass rewrites
+/// (`mov r64, gs:[0x58]`, not into rsp).
+pub fn is_tls_load(c: &[u8]) -> bool {
+    if c.len() < LOAD_LEN {
+        return false;
+    }
+    let rex = c[1];
+    let reg = usize::from((c[3] >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
+    c[0] == 0x65
+        && (rex == 0x48 || rex == 0x4C)
+        && c[2] == 0x8B
+        && c[3] & 0xC7 == 0x04
+        && c[4..LOAD_LEN] == [0x25, 0x58, 0, 0, 0]
+        && reg != 4
+}
+
+/// Whether `c` starts with what this pass writes in place of such a load
+/// (`call thunk; nop4`), so that a byte check of title code can accept it.
+pub fn is_redirected_load(c: &[u8]) -> bool {
+    c.len() >= LOAD_LEN && c[0] == 0xE8 && c[5..LOAD_LEN] == [0x0F, 0x1F, 0x40, 0x00]
+}
+
+/// Whether `live` (title code as it is in memory) holds `expected` (its
+/// bytes in the file), each TLS-array load of `expected` taken either as
+/// it is or as this pass rewrote it.
+pub fn same_code(live: &[u8], expected: &[u8]) -> bool {
+    if live.len() != expected.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < expected.len() {
+        if is_tls_load(&expected[i..]) && (live[i..i + LOAD_LEN] == expected[i..i + LOAD_LEN] || is_redirected_load(&live[i..])) {
+            i += LOAD_LEN;
+        } else if live[i] == expected[i] {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Rewrites the TLS-array loads of `code` (at address `at`) as this pass
+/// does for the image with TLS index `index`, with thunks of its own near
+/// `at`; for tests of code that checks title bytes. Returns the loads
+/// patched.
+pub fn redirect_code(code: &mut [u8], at: usize, index: u32) -> Result<usize> {
+    let thunks = thunks(near(at, code.len())?, index)?;
+    Ok(patch(code, at, thunks))
+}
+
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. Returns the number of loads patched.
 ///
@@ -38,6 +100,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     } as *mut u32;
     // SAFETY: as above.
     let index = unsafe { index_at.read() };
+    IMAGE_TLS_INDEX.store(index, std::sync::atomic::Ordering::Relaxed);
     if index == 0 {
         return Ok(0);
     }
@@ -80,18 +143,11 @@ fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
     let mut i = 0;
     while i + LOAD_LEN <= code.len() {
         let c = &code[i..i + LOAD_LEN];
-        let rex = c[1];
-        let reg = usize::from((c[3] >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
+        let reg = usize::from((c[3] >> 3) & 7) | if c[1] & 4 != 0 { 8 } else { 0 };
         // shortcut: a byte match, not a decode. In the title all
         // 53,246 hits are instruction starts and none is missed (checked
         // against a full disassembly); decode .text if a title shows one.
-        if c[0] == 0x65
-            && (rex == 0x48 || rex == 0x4C)
-            && c[2] == 0x8B
-            && c[3] & 0xC7 == 0x04
-            && c[4..] == [0x25, 0x58, 0, 0, 0]
-            && reg != 4
-        {
+        if is_tls_load(c) {
             let rel = (thunks + reg * THUNK_SIZE) as i64 - (at + i + 5) as i64;
             code[i] = 0xE8;
             code[i + 1..i + 5].copy_from_slice(&(rel as i32).to_le_bytes());

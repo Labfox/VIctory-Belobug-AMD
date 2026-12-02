@@ -127,6 +127,20 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// description for every target, each target gets its own copy so the
 /// others keep theirs.
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
+    // A diagnostic (`VICTORY_ALPHA_TO_COVERAGE=0`): alpha to coverage off.
+    // With one sample a pixel the host keeps a pixel of alpha 0.5 or more
+    // and drops the rest; the console dithers it (its alpha-to-mask
+    // offsets), which the title's fades between levels of detail may count
+    // on: two levels crossing at alphas under 0.5 would both be dropped.
+    if blend.AlphaToCoverageEnable.as_bool() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!("a pipeline asks for alpha to coverage"));
+        if std::env::var_os("VICTORY_ALPHA_TO_COVERAGE").is_some_and(|v| v == "0") {
+            let mut off = *blend;
+            off.AlphaToCoverageEnable = false.into();
+            return host_blend(&off, targets);
+        }
+    }
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
     let blends = |i: usize| {
@@ -392,6 +406,15 @@ pub(crate) struct HostPipeline {
     /// (`victory_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
+    /// Precomputed hot-path flags derived once from `stages` at pipeline creation.
+    pub(crate) any_stores: bool,
+    pub(crate) is_bake: bool,
+    pub(crate) has_probe: bool,
+    pub(crate) needs_view_heap: bool,
+    pub(crate) is_ui_composite: bool,
+    pub(crate) mesh_split: u32,
+    #[cfg(feature = "diagnostics")]
+    pub(crate) any_watched: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -478,14 +501,22 @@ impl HostPipeline {
         if compute.is_none()
             && shaders
                 .iter()
-                .any(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh"))
+                .any(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh" | "geometry"))
         {
             return refuse(
-                "only vertex, mesh, pixel and compute stages are translated",
+                "only vertex, mesh, geometry, pixel and compute stages are translated",
                 shaders,
             );
         }
         let mesh = find("mesh");
+        // The title's geometry stage (the GS half of the console's merged
+        // ES+GS stage, translated as a geometry shader): between the vertex
+        // shader (the container's hardware-VS program, which computes what
+        // its ES program hands the GS) and the pixel shader.
+        let geometry = find("geometry");
+        if mesh.is_some() && geometry.is_some() {
+            return refuse("a mesh pipeline with a geometry stage", shaders);
+        }
         let stages = if let Some(cs) = compute {
             vec![(cs, D3D12_SHADER_VISIBILITY_ALL)]
         } else {
@@ -496,6 +527,7 @@ impl HostPipeline {
             };
             let mut stages = vec![first];
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
+            stages.extend(geometry.map(|gs| (gs, D3D12_SHADER_VISIBILITY_GEOMETRY)));
             stages
         };
         if compute.is_none() && mesh.is_some() && !victory_shader::emit::host_mesh_shaders() {
@@ -652,6 +684,27 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        let any_stores = bound.iter().any(|s| s.translated().stores);
+        let is_bake = bound
+            .iter()
+            .any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
+        let has_probe = bound.iter().any(|s| s.shader.probe.is_some());
+        let needs_view_heap = bound
+            .iter()
+            .any(|s| !s.root_uavs.is_empty() || !s.root_srvs.is_empty());
+        let is_ui_composite = bound
+            .iter()
+            .any(|s| s.shader.ui_part == Some(crate::framegen::UiPart::Vertex))
+            && bound
+                .iter()
+                .any(|s| s.shader.ui_part == Some(crate::framegen::UiPart::Pixel));
+        let mesh_split = bound
+            .iter()
+            .flat_map(|s| s.translated().host.user_data.iter())
+            .find(|u| u.root == victory_shader::RootType::Other(victory_shader::emit::USER_MESH_SPLIT))
+            .map_or(1, |u| u.dword.max(1));
+        #[cfg(feature = "diagnostics")]
+        let any_watched = bound.iter().any(|s| s.shader.watched);
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -703,6 +756,14 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                any_stores,
+                is_bake,
+                has_probe,
+                needs_view_heap,
+                is_ui_composite,
+                mesh_split,
+                #[cfg(feature = "diagnostics")]
+                any_watched,
                 state: String::new(),
                 emulated: None,
             });
@@ -757,17 +818,42 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                any_stores,
+                is_bake,
+                has_probe,
+                needs_view_heap,
+                is_ui_composite,
+                mesh_split,
+                #[cfg(feature = "diagnostics")]
+                any_watched,
                 state: String::new(),
                 emulated: None,
             });
         }
 
+        // The stages by visibility: the vertex shader is the first, a pixel
+        // and a geometry shader may follow.
+        let code_of = |visibility: D3D12_SHADER_VISIBILITY| {
+            stages
+                .iter()
+                .find(|(_, v)| *v == visibility)
+                .and_then(|(s, _)| s.translated())
+                .map_or(D3D12_SHADER_BYTECODE::default(), |t| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
+                    BytecodeLength: t.host.dxil.len(),
+                })
+        };
+        let title_gs = geometry
+            .and_then(|gs| gs.translated())
+            .map(|t| &t.host.dxil[..]);
         // A pipeline the title makes for rectangles gets a geometry stage
         // that completes each one from the three vertices the vertex
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
-        if g.topology.0 == RECTANGLES {
+        if g.topology.0 == RECTANGLES && title_gs.is_some() {
+            tracing::warn!(?shaders, "rectangles drawn through the title's geometry stage: no rectangle stage of ours");
+        } else if g.topology.0 == RECTANGLES {
             let ps = stages.get(1).and_then(|(s, _)| s.translated());
             let vs = &stages[0].0.translated()?.host.dxil;
             match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
@@ -779,7 +865,9 @@ impl HostPipeline {
         // behind the title's own vertex shader: a geometry stage gives each
         // triangle the barycentrics it reads (`barycentric_gs`).
         let mut bary_gs = None;
+        // (Not behind a geometry stage of the title's: that one is used.)
         if rect_gs.is_none()
+            && title_gs.is_none()
             && g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
             && let Some(ps) = stages.get(1).and_then(|(s, _)| s.translated())
             && let Some(vs) = stages[0].0.translated()
@@ -794,13 +882,15 @@ impl HostPipeline {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
-            PS: code(1),
-            GS: rect_gs.as_ref().or(bary_gs.as_ref()).map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
-                D3D12_SHADER_BYTECODE {
+            PS: code_of(D3D12_SHADER_VISIBILITY_PIXEL),
+            GS: match (title_gs, rect_gs.as_ref().or(bary_gs.as_ref())) {
+                (Some(_), _) => code_of(D3D12_SHADER_VISIBILITY_GEOMETRY),
+                (None, Some(gs)) => D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
-                }
-            }),
+                },
+                (None, None) => D3D12_SHADER_BYTECODE::default(),
+            },
             BlendState: host_blend(&g.blend, &g.targets),
             SampleMask: g.sample_mask,
             RasterizerState: g.rasterizer,
@@ -823,19 +913,26 @@ impl HostPipeline {
             SampleDesc: g.samples,
             ..Default::default()
         };
-        // A pipeline with the geometry stage has a name of its own in the
+        // A pipeline with a geometry stage has a name of its own in the
         // library; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::library::name(
-                "graphics rectangles",
+        let ps_code = code_bytes(&code_of(D3D12_SHADER_VISIBILITY_PIXEL));
+        let name = |gs: Option<&Vec<u8>>| match (title_gs, gs) {
+            (Some(gs), _) => super::library::name(
+                "graphics geometry",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &[&code_bytes(&code(0)), &ps_code, gs],
                 &state,
             ),
-            None => super::library::name(
+            (None, Some(gs)) => super::library::name(
+                "graphics rectangles",
+                &root_blob,
+                &[&code_bytes(&code(0)), &ps_code, &gs[..]],
+                &state,
+            ),
+            (None, None) => super::library::name(
                 "graphics",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[&code_bytes(&code(0)), &ps_code],
                 &state,
             ),
         };
@@ -891,6 +988,14 @@ impl HostPipeline {
             inputs: g.elements(),
             rects: rect_gs.is_some(),
             emulated: None,
+            any_stores,
+            is_bake,
+            has_probe,
+            needs_view_heap,
+            is_ui_composite,
+            mesh_split,
+            #[cfg(feature = "diagnostics")]
+            any_watched,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

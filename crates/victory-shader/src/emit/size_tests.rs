@@ -211,6 +211,14 @@ fn the_record_count_of_a_structured_buffer_read_by_index() {
     ];
     let words = [TABLE, COUNT, &load, STORE].concat();
     let shader = build(&words, (4, 16)).expect("translates");
+    // The bytes from the host's table by heap slot, not `getDimensions`
+    // (AMD's compiler crashed on the query followed by the read).
+    assert_eq!(
+        shader.root_srvs.contains(&super::SLOT_STRIDES),
+        super::size_from_table(),
+        "{:?}",
+        shader.root_srvs
+    );
     let (mut data, texel) = ([0u32; 12], [[0.0; 4]; 1]);
     data[0] = 77;
     let views = [

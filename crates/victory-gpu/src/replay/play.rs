@@ -19,6 +19,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
 use super::edit::{self, Clamp, RESULTS};
+pub use super::edit::AmbientEdit;
 use super::gpu::{self, Seen, Worker};
 use super::snap::read_sub;
 use super::states::{
@@ -77,6 +78,47 @@ pub struct Options {
     pub batch_clamps: u32,
     pub skip_hash_passes: bool,
     pub one_submit: bool,
+    /// Submissions with no copies of what the CPU wrote before them joined
+    /// to the one before, with a full wait between: as the host sends the
+    /// parts it prepared together (`VICTORY_JOIN_SEND`).
+    pub join_quiet: bool,
+    /// 1: the copies of what the CPU wrote go in the call of the submission
+    /// they come before, as the host's own copies do; more: so many
+    /// submissions in one call, their copies first, a full wait between
+    /// two submissions, as the host sends parts prepared together with
+    /// `VICTORY_JOIN_PARTS` and `VICTORY_JOIN_SEND`. 0: each in a call of
+    /// its own, as recorded.
+    pub join_parts: u32,
+    /// Clamp passes that the host's wide batches would have joined to the
+    /// one before them (`VICTORY_INDIRECT_BATCH_WIDE`) left out, as
+    /// `skip_clamps` does ([`edit::joinable_clamps`]).
+    pub join_clamps: bool,
+    /// The batched clamps run by this build's pass of one group with a
+    /// prefix sum (`VICTORY_CLAMP_SCAN`).
+    pub clamp_scan: bool,
+    /// Barrier calls of the clamps joined to the call right before them
+    /// (`VICTORY_JOIN_CLAMP_BARRIERS`).
+    pub merge_clamp_barriers: bool,
+    /// The reflections' stand-in (`crate::ambient`, `VICTORY_REFLECT_STANDIN`)
+    /// after each `CS_TemporalResolve2_Opaque` of the frame: the estimate's
+    /// share, the most, the least and whether views with sky keep the title's
+    /// (1; 0: not, to see what it does indoors), and whether that counts only
+    /// where the title's own light is the sky's (1, `VICTORY_REFLECT_SKYLIT`;
+    /// 0: as before), with the cells and points as the capture has them
+    /// (recorded with `VICTORY_AMBIENT=<share>`).
+    pub reflect: Option<[f32; 5]>,
+    /// The stand-in for the indirect light the capture has reads the depth
+    /// from this place of the title's table instead (dwords into the table of
+    /// root parameter 0: `crate::ambient::DEPTH` before and after a fix).
+    pub ambient_depth: Option<u32>,
+    /// This build's stand-in for the diffuse light (`crate::ambient`) in
+    /// place of the one the capture has, changed as [`edit::AmbientEdit`]
+    /// says (a small share stands for a view whose estimate fell, as when
+    /// looking down at the road; 0: the title's own light; a bright region
+    /// for a sign coming into view). The report gives the title's own light
+    /// and the fill light it found.
+    pub ambient: Option<edit::AmbientEdit>,
+
     /// Copies of what the CPU wrote leave alone what the card wrote in this
     /// run (`merge`).
     pub merge: bool,
@@ -108,6 +150,56 @@ pub struct Options {
     /// The system's breadcrumbs after every command, as
     /// `VICTORY_D3D12_DRED=light` has them.
     pub breadcrumbs: bool,
+    /// Bytes put over buffers' contents wherever the capture brings them
+    /// (the frame's start and what the CPU wrote between submissions): to
+    /// see what a pass does with other inputs, as the title's own would
+    /// have given ([`Poke`]).
+    pub pokes: Vec<Poke>,
+}
+
+/// `--poke`: `bytes` over buffer `res` from byte `at`, in every copy of the
+/// capture that brings those bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Poke {
+    pub res: u32,
+    pub at: u64,
+    pub bytes: Vec<u8>,
+}
+
+/// Puts the bytes of `pokes` that fall in `into`, which holds buffer
+/// `res`'s bytes from `at` on, over them; how many bytes it put.
+pub(crate) fn poke(pokes: &[Poke], res: u32, at: u64, into: &mut [u8]) -> usize {
+    let mut put = 0;
+    for p in pokes.iter().filter(|p| p.res == res) {
+        let end = (p.at + p.bytes.len() as u64).min(at + into.len() as u64);
+        let start = p.at.max(at);
+        if start < end {
+            let (from, to) = ((start - p.at) as usize, (start - at) as usize);
+            let n = (end - start) as usize;
+            into[to..to + n].copy_from_slice(&p.bytes[from..from + n]);
+            put += n;
+        }
+    }
+    put
+}
+
+/// [`poke`] into `len` bytes from byte `offset` of a mapped upload buffer.
+fn poke_staging(pokes: &[Poke], res: u32, at: u64, staging: &ID3D12Resource, offset: u64, len: u64) -> usize {
+    if !pokes.iter().any(|p| p.res == res && p.at < at + len && at < p.at + p.bytes.len() as u64) {
+        return 0;
+    }
+    let mut p = std::ptr::null_mut();
+    // SAFETY: an upload buffer the player made and filled, not yet copied
+    // from (the copies are recorded now); `offset + len` lies in it.
+    unsafe {
+        if staging.Map(0, None, Some(&mut p)).is_err() {
+            return 0;
+        }
+        let into = std::slice::from_raw_parts_mut(p.cast::<u8>().add(offset as usize), len as usize);
+        let put = poke(pokes, res, at, into);
+        staging.Unmap(0, None);
+        put
+    }
 }
 
 impl Default for Options {
@@ -126,6 +218,14 @@ impl Default for Options {
             batch_clamps: 0,
             skip_hash_passes: false,
             one_submit: false,
+            join_quiet: false,
+            join_parts: 0,
+            join_clamps: false,
+            clamp_scan: false,
+            merge_clamp_barriers: false,
+            reflect: None,
+            ambient_depth: None,
+            ambient: None,
             merge: true,
             wait_all: false,
             wait_lists: false,
@@ -139,6 +239,7 @@ impl Default for Options {
             compare: false,
             debug: false,
             breadcrumbs: false,
+            pokes: Vec::new(),
         }
     }
 }
@@ -151,6 +252,14 @@ impl Options {
             || self.batch_clamps > 0
             || self.skip_hash_passes
             || self.one_submit
+            || self.join_quiet
+            || self.join_parts > 0
+            || self.join_clamps
+            || self.clamp_scan
+            || self.merge_clamp_barriers
+            || self.reflect.is_some()
+            || self.ambient_depth.is_some()
+            || self.ambient.is_some()
             || self.wait_all
             || self.wait_lists
             || self.only.is_some()
@@ -166,6 +275,14 @@ impl Options {
             batch_clamps: 0,
             skip_hash_passes: false,
             one_submit: false,
+            join_quiet: false,
+            join_parts: 0,
+            join_clamps: false,
+            clamp_scan: false,
+            merge_clamp_barriers: false,
+            reflect: None,
+            ambient_depth: None,
+            ambient: None,
             wait_all: false,
             wait_lists: false,
             awake: false,
@@ -191,6 +308,10 @@ pub struct Report {
     pub categories: Vec<(String, f64, u32)>,
     /// With detailed timing: ms, count and name of the costliest pipelines.
     pub shaders: Vec<(f64, u32, String)>,
+    /// With detailed timing: the costliest lists, by their place in the
+    /// frame: ms (median of the loops) and the pipelines that take most of
+    /// it.
+    pub lists: Vec<(usize, f64, String)>,
     /// Against the presented picture: dB (infinite: the same), and whether
     /// its bytes are the same.
     pub picture: Option<(f64, bool)>,
@@ -245,6 +366,12 @@ impl Report {
             let _ = writeln!(t, "  costliest pipelines, ms (commands):");
             for (ms, n, name) in &self.shaders {
                 let _ = writeln!(t, "    {ms:8.2}  {n:6}  {name}");
+            }
+        }
+        if !self.lists.is_empty() {
+            let _ = writeln!(t, "  costliest lists, ms (place in the frame: what takes most of it):");
+            for (place, ms, what) in &self.lists {
+                let _ = writeln!(t, "    {ms:8.2}  {place:4}: {what}");
             }
         }
         match self.picture {
@@ -322,6 +449,66 @@ fn of_ours(category: &'static str) -> &'static str {
         "resolves" => "resolves (lists of ours)",
         other => other,
     }
+}
+
+/// A buffer view slot's resource, the byte its view begins at in it, and
+/// its bytes (shader and unordered access views of buffers).
+fn buffer_bytes(s: &Slot) -> Option<(u32, u64, u64)> {
+    if s.described == 0 || s.res == NONE {
+        return None;
+    }
+    // SAFETY: the description lies in the slot unaligned, of its kind.
+    let (format, first, count, stride) = unsafe {
+        match s.kind {
+            slot::SRV => {
+                let d = s.desc.as_ptr().cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>().read_unaligned();
+                if d.ViewDimension != D3D12_SRV_DIMENSION_BUFFER {
+                    return None;
+                }
+                let b = d.Anonymous.Buffer;
+                (d.Format.0 as u32, b.FirstElement, b.NumElements, b.StructureByteStride)
+            }
+            slot::UAV => {
+                let d = s.desc.as_ptr().cast::<D3D12_UNORDERED_ACCESS_VIEW_DESC>().read_unaligned();
+                if d.ViewDimension != D3D12_UAV_DIMENSION_BUFFER {
+                    return None;
+                }
+                let b = d.Anonymous.Buffer;
+                (d.Format.0 as u32, b.FirstElement, b.NumElements, b.StructureByteStride)
+            }
+            _ => return None,
+        }
+    };
+    let element = if stride > 0 {
+        u64::from(stride)
+    } else {
+        crate::resource::element(format).map(|(bytes, _)| bytes)?
+    };
+    Some((s.res, first.checked_mul(element)?, u64::from(count) * element))
+}
+
+/// Whether a slot is a raw buffer view (R32 typeless, the raw flag).
+fn raw_slot(s: &Slot) -> bool {
+    // SAFETY: as in `buffer_bytes`.
+    unsafe {
+        match s.kind {
+            slot::SRV => {
+                let d = s.desc.as_ptr().cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>().read_unaligned();
+                d.Format.0 == 39 && d.Anonymous.Buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0
+            }
+            slot::UAV => {
+                let d = s.desc.as_ptr().cast::<D3D12_UNORDERED_ACCESS_VIEW_DESC>().read_unaligned();
+                d.Format.0 == 39 && d.Anonymous.Buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Where a view heap's raw twins begin (the host layer's heaps of 2,097,152
+/// views; `VICTORY_REPLAY_RAW_VIEWS`).
+fn raw_twins_at() -> u32 {
+    std::env::var("VICTORY_REPLAY_RAW_VIEWS").ok().and_then(|v| v.parse().ok()).unwrap_or(2_097_152)
 }
 
 fn median(v: &[f64]) -> f64 {
@@ -443,13 +630,37 @@ pub fn listing(folder: &Path, lists: (u32, u32), line: &mut dyn FnMut(&str)) -> 
         } else {
             let d = &r.desc;
             line(&format!(
-                "texture {} {}x{}x{} mips {} f{}: {}",
-                r.id, d.width, d.height, d.depth, d.mips, d.format, r.name
+                "texture {} {}x{}x{} mips {} f{} flags {:#x} layout {}, {:?}{}: {}",
+                r.id,
+                d.width,
+                d.height,
+                d.depth,
+                d.mips,
+                d.format,
+                d.flags,
+                d.layout,
+                r.place,
+                if r.idle { ", idle" } else { "" },
+                r.name
             ));
         }
     }
+    // Where `contents.bin` and `deltas.bin` hold what (ZERO: all zeros).
+    for c in &frame.contents {
+        line(&format!(
+            "contents of {} from {:#x}: {} subresources, {:#x} bytes at {:#x} of contents.bin",
+            c.res, c.first, c.count, c.len, c.file
+        ));
+    }
     let mut place = 0;
     for (i, s) in frame.submits.iter().enumerate() {
+        // What the CPU wrote before it (copies standing for it in a replay).
+        for d in &s.deltas {
+            line(&format!(
+                "submission {i} copies what the CPU wrote: buffer {} at {:#x}, {:#x} bytes at {:#x} of deltas.bin",
+                d.res, d.at, d.len, d.file
+            ));
+        }
         for &l in s.lists.iter().filter(|&&l| l != MISSING) {
             let here = place;
             place += 1;
@@ -493,12 +704,19 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
             None => HashMap::new(),
         };
         let mut b = player.prepare(options)?;
+        // (Without, the card's clocks fall between runs: capture-2 took
+        // 49 ms a frame instead of 34, with loops from 43 to 56.)
+        let _awake = if options.awake { crate::host::awake::start(&player.device, || true) } else { None };
         let (mut stamps_a, mut stamps_b) = (Vec::new(), Vec::new());
-        for _ in 0..options.loops.max(1) {
+        for _ in 1..options.loops.max(1) {
             stamps_a.push(player.once(&plain, &mut a)?);
             stamps_b.push(player.once(options, &mut b)?);
         }
+        // The first's report (and picture) before the second's last loop:
+        // taken after it, `replay-unchanged.png` was the second's picture.
+        stamps_a.push(player.once(&plain, &mut a)?);
         out.push(("unchanged".into(), player.finish(&plain, a, &stamps_a)?));
+        stamps_b.push(player.once(options, &mut b)?);
         out.push(("with the experiments".into(), player.finish(options, b, &stamps_b)?));
         return Ok(out);
     }
@@ -546,6 +764,10 @@ pub struct Player {
     _target_heaps: Vec<ID3D12DescriptorHeap>,
     /// Copies of what the frame changes, as at its start.
     masters: Vec<(u32, ID3D12Resource)>,
+    /// Textures whose copy is a buffer of their subresources ([`master_copy`]).
+    flat_masters: HashSet<u32>,
+    /// What the debug layer said as lists ran, for the report.
+    said: Vec<String>,
     /// What the CPU wrote between submissions, and for each submission
     /// where in it.
     deltas: Option<ID3D12Resource>,
@@ -568,6 +790,23 @@ pub struct Player {
     /// States as the last run left them (`diverge`).
     at: States,
     notes: Vec<String>,
+    /// The title's shaders' program names by their hash, from `names.txt`
+    /// in the capture (`victory replay --names`), with " (traces)" for those
+    /// that trace rays.
+    names: HashMap<String, String>,
+}
+
+/// `names.txt`: lines of a hash, a stage, a program name and `traces` if
+/// it traces rays.
+fn read_names(text: &str) -> HashMap<String, String> {
+    text.lines()
+        .filter_map(|l| {
+            let mut words = l.split_whitespace();
+            let (hash, _stage, name) = (words.next()?, words.next()?, words.next()?);
+            let traces = if words.next() == Some("traces") { " (traces)" } else { "" };
+            Some((hash.to_owned(), format!("{name}{traces}")))
+        })
+        .collect()
 }
 
 /// What a command of a list is timed as.
@@ -608,6 +847,7 @@ impl Player {
             .iter()
             .map(|l| Cmd::all(&l.commands.0))
             .collect::<std::result::Result<_, _>>()?;
+        let names = std::fs::read_to_string(folder.join("names.txt")).map_or_else(|_| HashMap::new(), |t| read_names(&t));
         let mut player = Player {
             folder,
             worker: Worker::new(&device, &queue)?,
@@ -625,6 +865,8 @@ impl Player {
             targets: HashMap::new(),
             _target_heaps: Vec::new(),
             masters: Vec::new(),
+            flat_masters: HashSet::new(),
+            said: Vec::new(),
             deltas: None,
             delta_parts: Vec::new(),
             start: HashMap::new(),
@@ -642,25 +884,38 @@ impl Player {
                 .iter()
                 .map(|n| format!("recorder: {n}"))
                 .collect(),
+            names,
             frame,
         };
         player.check()?;
         let mut steps: Vec<(&str, std::time::Duration)> = Vec::new();
-        let mut step = |what: &'static str, at: &mut Instant| {
+        // Each stage is waited for: a card lost names the stage it was lost
+        // in, with what the system knows of it (`Player::lost`).
+        let mut stage = |player: &mut Player,
+                         what: &'static str,
+                         run: &mut dyn FnMut(&mut Player) -> Result<()>|
+         -> Result<()> {
+            tracing::info!("replay: {what}");
+            let at = Instant::now();
+            run(player)
+                .and_then(|()| Ok(player.worker.idle()?))
+                .map_err(|e| e.context(format!("loading the capture: {what}{}", player.lost())))?;
             steps.push((what, at.elapsed()));
-            *at = Instant::now();
+            Ok(())
         };
-        let mut at = Instant::now();
-        player.make_resources(options.buffers, &options.only_buffers)?;
-        step("resources", &mut at);
-        player.make_pipelines(options.shaders.as_deref())?;
-        step("pipelines", &mut at);
-        player.make_descriptors()?;
-        step("descriptors", &mut at);
-        player.load_contents()?;
-        step("contents", &mut at);
-        player.make_masters(options.buffers, options.restore)?;
-        step("copies to restore from", &mut at);
+        stage(&mut player, "resources", &mut |p| {
+            p.make_resources(options.buffers, &options.only_buffers)
+        })?;
+        stage(&mut player, "pipelines", &mut |p| p.make_pipelines(options.shaders.as_deref()))?;
+        stage(&mut player, "descriptors", &mut |p| p.make_descriptors())?;
+        stage(&mut player, "contents", &mut |p| p.load_contents(&options.pokes))?;
+        stage(&mut player, "copies to restore from", &mut |p| {
+            p.make_masters(options.restore)
+        })?;
+        if let Some(q) = &player.info {
+            let said = debug_messages(q);
+            player.notes.extend(said.into_iter().map(|m| format!("loading: {m}")));
+        }
         let steps: Vec<String> = steps
             .iter()
             .map(|(w, d)| format!("{w} {:.1} s", d.as_secs_f64()))
@@ -681,6 +936,30 @@ impl Player {
             steps.join(", ")
         ));
         Ok(player)
+    }
+
+    /// With the card lost: why, the debug layer's errors, and what the
+    /// system's device-removed data says (the fault's address and the
+    /// allocations there, the lists that did not finish and where they
+    /// stopped). Empty while the card is there.
+    fn lost(&self) -> String {
+        // SAFETY: plain queries.
+        let Err(why) = (unsafe { self.device.GetDeviceRemovedReason() }) else {
+            return String::new();
+        };
+        let mut text = format!("; the card was lost: {why}");
+        if let Some(q) = &self.info {
+            for m in debug_messages(q) {
+                let _ = write!(text, "; {m}");
+            }
+        }
+        text.push_str(&gpu::removal_data(&self.device));
+        text
+    }
+
+    /// What was noted of the capture and the loading.
+    pub fn notes(&self) -> &[String] {
+        &self.notes
     }
 
     fn note(&mut self, n: String) {
@@ -722,6 +1001,37 @@ impl Player {
         if unknown > 0 {
             self.note(format!(
                 "{unknown} root views name memory in no known buffer: they are null in the replay"
+            ));
+        }
+        // Arguments of indirect calls that are addresses: the replay's
+        // buffers lie elsewhere, so they would name memory of nothing.
+        let addressed: HashSet<u32> = self
+            .frame
+            .signatures
+            .iter()
+            .filter(|s| {
+                s.args.iter().any(|a| {
+                    [
+                        D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW,
+                        D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW,
+                        D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW,
+                        D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW,
+                        D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW,
+                    ]
+                    .contains(&D3D12_INDIRECT_ARGUMENT_TYPE(a[0] as i32))
+                })
+            })
+            .map(|s| s.id)
+            .collect();
+        let calls = self
+            .commands
+            .iter()
+            .flatten()
+            .filter(|c| matches!(c, Cmd::Indirect { signature, .. } if addressed.contains(signature)))
+            .count();
+        if calls > 0 {
+            self.note(format!(
+                "{calls} indirect calls take addresses from their arguments, which are not rewritten: they would read memory of nothing"
             ));
         }
         Ok(())
@@ -767,8 +1077,6 @@ impl Player {
                 _ => gpu::to_props(p),
             }
         };
-        // Flags a replay has no use for: sharing, display, not zeroed.
-        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x1000;
         let used_by_buffers_only: HashSet<u32> = {
             let mut textures = HashSet::new();
             for r in &self.frame.resources {
@@ -790,7 +1098,7 @@ impl Player {
                 SizeInBytes: h.size,
                 Properties: props(&h.props, only.is_empty() && used_by_buffers_only.contains(&h.id)),
                 Alignment: h.alignment,
-                Flags: D3D12_HEAP_FLAGS(h.flags & !DROP),
+                Flags: heap_flags(h.flags),
             };
             let mut heap: Option<ID3D12Heap> = None;
             // SAFETY: plain creation.
@@ -809,7 +1117,7 @@ impl Player {
                 *m = (m.0 + 1, m.1 + r.desc.width);
             }
             let mut desc = gpu::to_desc(&r.desc);
-            // Heaps are made without sharing across adapters (DROP), so a
+            // Heaps are made without sharing across adapters (`heap_flags`), so a
             // resource cannot ask for it: buffers placed in a heap the host
             // opened from title memory (renderer port 1) have the flag, and
             // were refused ("parameter incorrect"), and the frame's work on
@@ -844,7 +1152,7 @@ impl Player {
                         };
                         self.device.CreateCommittedResource(
                             &p,
-                            D3D12_HEAP_FLAGS(flags & !DROP),
+                            heap_flags(*flags),
                             &desc,
                             state,
                             clear,
@@ -875,6 +1183,10 @@ impl Player {
                     } else {
                         0
                     };
+                    // By its number in device-removed data (`lost`).
+                    let named = windows::core::HSTRING::from(format!("{} {}", r.id, r.name));
+                    // SAFETY: a live resource; the name is copied.
+                    let _ = unsafe { res.SetName(&named) };
                     self.objects.insert(
                         r.id,
                         Object {
@@ -1029,15 +1341,26 @@ impl Player {
             return format!("pipeline {id}");
         };
         let code: Vec<String> = self.hashes(p);
+        let named = self.program_names(p);
         format!(
-            "{} (DXIL {})",
+            "{}{} (DXIL {})",
             if p.name.is_empty() {
                 "unnamed"
             } else {
                 &p.name
             },
+            if named.is_empty() { String::new() } else { format!(" {}", named.join(" + ")) },
             code.join(" ")
         )
+    }
+
+    /// The program names of the title's shaders of a pipeline (`names.txt`).
+    fn program_names(&self, p: &wire::Pipeline) -> Vec<&str> {
+        p.name
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .filter(|w| w.len() == 16)
+            .filter_map(|h| self.names.get(h).map(String::as_str))
+            .collect()
     }
 
     fn hashes(&self, p: &wire::Pipeline) -> Vec<String> {
@@ -1146,6 +1469,37 @@ impl Player {
         }
     }
 
+    /// The raw twin `twin` (slot `at`) of buffer view `main` moved to where
+    /// the view begins, as the host layer moves it (`descriptor::host::move_raw`)
+    /// for a view that does not begin on 16 bytes: the recorded creation is
+    /// the twin from the 16 bytes before, which the host layer changes in its
+    /// slot afterwards. Without it, a replay reads such buffers some bytes
+    /// early (capture-1: the car lamp's per-instance records in one frame of
+    /// two, 4 bytes early, the lamp dull). `VICTORY_REPLAY_MOVED_TWINS=0`:
+    /// as recorded.
+    ///
+    /// # Safety
+    /// `at` is the slot `twin` was just made in, in memory the CPU sees.
+    unsafe fn move_twin(&self, main: &Slot, twin: &Slot, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+        if std::env::var_os("VICTORY_REPLAY_MOVED_TWINS").is_some_and(|v| v == "0") {
+            return false;
+        }
+        let (Some((res, from, _)), Some((twin_res, start, bytes))) = (buffer_bytes(main), buffer_bytes(twin)) else {
+            return false;
+        };
+        if res != twin_res || !raw_slot(twin) || from <= start || from - start >= 16 {
+            return false;
+        }
+        let Some(o) = self.objects.get(&res) else {
+            return false;
+        };
+        let Ok(bytes) = u32::try_from(bytes) else {
+            return false;
+        };
+        let by = (from - start) as u32;
+        crate::descriptor::host::move_raw(at, o.va + start, bytes, by)
+    }
+
     fn make_descriptors(&mut self) -> Result<()> {
         // A submission whose views replace ones that were in use gets a
         // version of the heaps of its own: lists are sent without waiting,
@@ -1233,6 +1587,28 @@ impl Player {
                             .CopyDescriptorsSimple(1, at(first + i), at(*first), kind);
                     }
                 }
+                // Twins moved where their views begin (`move_twin`).
+                let raw = raw_twins_at();
+                let run_slot = |i: u32| -> Option<Slot> {
+                    let k = h.runs.partition_point(|run| run.0 <= i).checked_sub(1)?;
+                    let (first, n, s) = h.runs.get(k)?;
+                    (i - first < *n).then_some(*s)
+                };
+                let mut current: HashMap<u32, Slot> = HashMap::new();
+                let watched: Option<u32> = std::env::var("VICTORY_REPLAY_TWIN_SLOT").ok().and_then(|v| v.parse().ok());
+                let mut moved = 0u64;
+                if !sampler && h.count > raw {
+                    for (first, n, s) in h.runs.iter().filter(|r| r.0 >= raw) {
+                        for i in *first..first + n {
+                            let main = run_slot(i - raw);
+                            let done = main.is_some_and(|main| self.move_twin(&main, s, at(i)));
+                            moved += u64::from(done);
+                            if watched == Some(i) {
+                                tracing::info!(i, done, main = ?main.map(|m| buffer_bytes(&m)), twin = ?buffer_bytes(s), "twin slot (runs)");
+                            }
+                        }
+                    }
+                }
                 let mut all = Vec::new();
                 for changes in &versions {
                     let mine: Vec<&(u32, u32, Slot)> =
@@ -1240,6 +1616,17 @@ impl Player {
                     for (_, i, s) in &mine {
                         if *i < h.count {
                             self.view(s, at(*i), sampler);
+                            current.insert(*i, *s);
+                        }
+                    }
+                    for (_, i, s) in &mine {
+                        if !sampler && *i >= raw && *i < h.count {
+                            let main = current.get(&(i - raw)).copied().or_else(|| run_slot(i - raw));
+                            let done = main.is_some_and(|main| self.move_twin(&main, s, at(*i)));
+                            moved += u64::from(done);
+                            if watched == Some(*i) {
+                                tracing::info!(i, done, main = ?main.map(|m| buffer_bytes(&m)), twin = ?buffer_bytes(s), "twin slot (a version)");
+                            }
                         }
                     }
                     if mine.is_empty()
@@ -1286,6 +1673,12 @@ impl Player {
                     all.push(Version { heap, gpu });
                 }
                 made.insert(h.id, (all, step as u64));
+                if moved > 0 {
+                    tracing::info!(heap = h.id, moved, "raw twins moved where their views begin (VICTORY_REPLAY_MOVED_TWINS)");
+                    self.notes.push(format!(
+                        "{moved} raw twins of buffer views moved to where their views begin, as the host layer moves them (VICTORY_REPLAY_MOVED_TWINS=0: as recorded)"
+                    ));
+                }
             }
         }
         self.descriptors = made;
@@ -1467,7 +1860,8 @@ impl Player {
         Ok(())
     }
 
-    fn load_contents(&mut self) -> Result<()> {
+    fn load_contents(&mut self, pokes: &[Poke]) -> Result<()> {
+        let poked = AtomicUsize::new(0);
         // Idle aliases first: a change of their state may write memory the
         // one in use holds.
         let known: HashSet<u32> = self.frame.contents.iter().map(|c| c.res).collect();
@@ -1515,6 +1909,7 @@ impl Player {
                 // SAFETY: an open list; live resources.
                 unsafe {
                     if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
+                        poked.fetch_add(poke_staging(pokes, c.res, c.first, staging, *at, *len), Ordering::Relaxed);
                         list.CopyBufferRegion(&o.res, c.first, staging, *at, *len);
                         continue;
                     }
@@ -1604,6 +1999,7 @@ impl Player {
         self.upload(&first, &file, |player, list, parts, staging| {
             for (d, len, at) in parts {
                 if let Some(o) = player.objects.get(&d.res) {
+                    poked.fetch_add(poke_staging(pokes, d.res, d.at, staging, *at, *len), Ordering::Relaxed);
                     // SAFETY: an open list; live buffers.
                     unsafe { list.CopyBufferRegion(&o.res, d.at, staging, *at, *len) };
                 }
@@ -1620,7 +2016,47 @@ impl Player {
                 self.delta_parts[i].push((d, total - later.last().map_or(0, |l| l.1)));
             }
         }
-        if total > 0 {
+        // Where the card has no room for them (capture-2: 1.5 GB of 16, with
+        // the copies to restore from over the budget), they stay in the PC's
+        // memory, written there directly: the card reads them from there, as
+        // it reads what the CPU writes in the title.
+        // (The copies to restore from are made after this, at most the size
+        // of the contents.)
+        let masters: u64 = self.frame.contents.iter().map(|c| c.len).sum();
+        if total > 0 && self.room().is_some_and(|room| room < total + masters + (1 << 30)) {
+            let (buffer, map) = gpu::buffer(&self.device, D3D12_HEAP_TYPE_UPLOAD, total, D3D12_RESOURCE_FLAG_NONE)?;
+            let map = map as usize;
+            let next = AtomicUsize::new(0);
+            let failed: std::sync::Mutex<Option<std::io::Error>> = std::sync::Mutex::default();
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        while let Some(((to, d), len, from)) = later.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            // SAFETY: this part's own bytes of the mapping.
+                            let into = unsafe { std::slice::from_raw_parts_mut((map + *to as usize) as *mut u8, *len as usize) };
+                            let done = if *from == ZERO {
+                                into.fill(0);
+                                Ok(())
+                            } else {
+                                read_at(&file, into, *from)
+                            };
+                            poked.fetch_add(poke(pokes, d.res, d.at, into), Ordering::Relaxed);
+                            if let Err(e) = done {
+                                failed.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(e);
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                return Err(e).context("the capture's changes by the CPU");
+            }
+            self.deltas = Some(buffer);
+            self.notes.push(format!(
+                "the CPU's changes ({} MB) are read from the PC's memory: the card has no room for them",
+                total >> 20
+            ));
+        } else if total > 0 {
             let (buffer, _) = gpu::buffer(
                 &self.device,
                 D3D12_HEAP_TYPE_DEFAULT,
@@ -1629,11 +2065,19 @@ impl Player {
             )?;
             self.deltas = Some(buffer.clone());
             self.upload(&later, &file, |_, list, parts, staging| {
-                for ((to, _), len, at) in parts {
+                for ((to, d), len, at) in parts {
+                    poked.fetch_add(poke_staging(pokes, d.res, d.at, staging, *at, *len), Ordering::Relaxed);
                     // SAFETY: an open list; live buffers.
                     unsafe { list.CopyBufferRegion(&buffer, *to, staging, *at, *len) };
                 }
             })?;
+        }
+        if !pokes.is_empty() {
+            self.notes.push(format!(
+                "--poke: {} bytes put over the capture's copies ({} asked for)",
+                poked.into_inner(),
+                pokes.iter().map(|p| p.bytes.len()).sum::<usize>()
+            ));
         }
         Ok(())
     }
@@ -1685,7 +2129,7 @@ impl Player {
     }
 
     /// Copies of what the frame changes; and the states it leaves.
-    fn make_masters(&mut self, buffers: Buffers, wanted: bool) -> Result<()> {
+    fn make_masters(&mut self, wanted: bool) -> Result<()> {
         let mut states = States::default();
         for r in &self.frame.resources {
             if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
@@ -1835,14 +2279,25 @@ impl Player {
             if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
                 desc.Flags = D3D12_RESOURCE_FLAG_NONE;
             }
+            // The copies lie in the PC's memory: they are only read between
+            // runs, and the frame's own memory must stay within the budget.
+            // With the copies of textures (2.4 GB) and some of buffers on
+            // the card, capture-2 ran 1 GB over it, and one dispatch of the
+            // title (CS_ScreenProbes_ActivateRays) took 22.8 ms instead of
+            // 0.9. A texture's copy is a buffer of its subresources as
+            // `GetCopyableFootprints` lays them out ([`master_copy`]); one
+            // of several samples stays a texture on the card.
+            let flat = r.desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER.0 && r.desc.samples[0] <= 1;
+            if flat {
+                desc = gpu::buffer_desc(gpu::footprints(&self.device, &desc, 0, o.subs).1, D3D12_RESOURCE_FLAG_NONE);
+            }
             // SAFETY: a plain query.
             let size = unsafe { self.device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes;
-            let room = self.room();
-            let buffer = r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0;
-            // With all buffers in the card's memory there is no room for
-            // their copies as well.
-            let pc = buffer
-                && (buffers == Buffers::Card || room.is_some_and(|room| room < size + (1 << 30)));
+            let buffer = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+            let pc = buffer;
+            if flat {
+                self.flat_masters.insert(id);
+            }
             let props = if pc {
                 D3D12_HEAP_PROPERTIES {
                     Type: D3D12_HEAP_TYPE_CUSTOM,
@@ -1888,6 +2343,7 @@ impl Player {
         // Filled now: the resources are as at the frame's start. Masters
         // stay in the copy-source state (buffers decay).
         let (masters, objects, start) = (&self.masters, &self.objects, &self.start);
+        let (device, flat, resources) = (&self.device, &self.flat_masters, &self.frame.resources);
         for some in masters.chunks(256) {
             let (mut before, mut after) = (Vec::new(), Vec::new());
             for (id, m) in some {
@@ -1907,7 +2363,8 @@ impl Player {
                 unsafe {
                     barriers(list, &before);
                     for (id, m) in some {
-                        list.CopyResource(m, &objects[id].res);
+                        let o = &objects[id];
+                        master_copy(device, list, o, &resources[o.index].desc, m, flat.contains(id), true);
                     }
                     barriers(list, &after);
                 }
@@ -1993,7 +2450,8 @@ impl Player {
                 barriers(list, &plain);
                 barriers(list, &into);
                 for (id, m) in &restored {
-                    list.CopyResource(&objects[id].res, *m);
+                    let o = &objects[id];
+                    master_copy(&self.device, list, o, &self.frame.resources[o.index].desc, m, self.flat_masters.contains(id), false);
                 }
                 if let Some(merger) = &self.merger {
                     for (id, base) in &merger.bases {
@@ -2031,10 +2489,12 @@ impl Player {
             .iter()
             .filter(|p| {
                 let hashes = self.hashes(p);
+                let named = self.program_names(p);
                 o.skip_shaders.iter().any(|s| {
                     !s.is_empty()
                         && (p.name.contains(s.as_str())
-                            || hashes.iter().any(|h| h.contains(s.as_str())))
+                            || hashes.iter().any(|h| h.contains(s.as_str()))
+                            || named.iter().any(|n| n.contains(s.as_str())))
                 })
             })
             .map(|p| p.id)
@@ -2053,10 +2513,49 @@ impl Player {
             .filter(|p| p.parts.iter().any(|part| matches!(part, wire::Part::Code { kind, .. } if *kind == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS.0)))
             .map(|p| p.id)
             .collect();
+        // The reflections' stand-in: after the reflections' resolve, with
+        // the buffers the stand-in for the indirect light had in the capture.
+        let reflect = o.reflect.and_then(|[level, most, least, outdoors, skylit]| {
+            let Some(ambient) = edit::find_ambient(self.commands.iter().map(Vec::as_slice)) else {
+                report.notes.push("--reflect: the capture has no stand-in for the indirect light (record with VICTORY_AMBIENT=<share>)".into());
+                return None;
+            };
+            let resolves: HashMap<u32, (u8, u32)> = self
+                .frame
+                .pipelines
+                .iter()
+                .filter_map(|p| {
+                    let kind = self.program_names(p).iter().find_map(|n| match crate::ambient::role(n.as_bytes()) {
+                        Some(crate::ambient::Role::Reflect(kind))
+                            if kind.target == crate::ambient::ReflectTarget::Opaque =>
+                        {
+                            Some(kind)
+                        }
+                        _ => None,
+                    })?;
+                    Some((p.id, kind.slots[0]))
+                })
+                .collect();
+            let words = crate::ambient::reflect_words_gated(
+                level,
+                most,
+                least,
+                ambient.size,
+                ambient.camera,
+                outdoors,
+                skylit > 0.0,
+                true,
+            );
+            Some((ambient, resolves, words))
+        });
+        let mut reflected = 0;
+        let mut deepened = 0;
+        let mut replaced = 0;
         let mut batched = edit::Batched::default();
         let mut jobs = Vec::new();
         let mut scratches = Vec::new();
         let (mut skipped, mut hashed, mut uavs, mut merged) = (0, 0, 0, 0);
+        let (mut joined_clamps, mut clamp_merged, mut scanned) = (0, 0, 0);
         let mut place = 0;
         let mut out = Vec::new();
         for s in &self.frame.submits {
@@ -2080,7 +2579,26 @@ impl Player {
                     && let Some(c) = clamps.get(here as usize)
                 {
                     cmds = edit::skip_clamps(cmds, c);
+                } else if o.join_clamps
+                    && let Some(c) = clamps.get(here as usize)
+                {
+                    let skip = edit::joinable_clamps(&cmds, c, &clamp, &compute);
+                    joined_clamps += skip.len();
+                    cmds = edit::skip_some_clamps(cmds, c, &skip);
                 }
+                if o.merge_clamp_barriers {
+                    let mut next = 0;
+                    let found = edit::find_clamps(&cmds, &clamp, &mut next, &|_| 0);
+                    let n;
+                    (cmds, n) = edit::merge_clamp_barriers(cmds, &found);
+                    clamp_merged += n;
+                }
+                if o.clamp_scan {
+                    let n;
+                    (cmds, n) = edit::scan_clamps(cmds, &clamp);
+                    scanned += n;
+                }
+
                 if o.batch_clamps > 0 {
                     let scratch = edit::BATCH_SCRATCH - here;
                     let done;
@@ -2116,6 +2634,19 @@ impl Player {
                     (cmds, n) = edit::merge_barriers(cmds);
                     merged += n;
                 }
+                if let Some(dwords) = o.ambient_depth {
+                    (cmds, n) = edit::ambient_depth(cmds, dwords);
+                    deepened += n;
+                }
+                if let Some(change) = o.ambient {
+                    (cmds, n) = edit::ambient(cmds, change);
+                    replaced += n;
+                }
+                if let Some((ambient, resolves, words)) = &reflect {
+                    let at = (crate::ambient::REFLECT_DEPTH, crate::ambient::SKY_PROBE);
+                    (cmds, n) = edit::reflect(cmds, resolves, ambient, words, at);
+                    reflected += n;
+                }
                 lists.push(cmds);
             }
             out.push(lists);
@@ -2134,6 +2665,53 @@ impl Player {
                 .notes
                 .push(format!("--skip-shader left out {skipped} commands"));
         }
+        if o.join_clamps {
+            report.notes.push(format!("--join-clamps left out {joined_clamps} clamp passes that wide batches join to the one before"));
+        }
+        if o.merge_clamp_barriers {
+            report.notes.push(format!("--merge-clamp-barriers joined {clamp_merged} barrier calls of clamps to the call before"));
+        }
+        if o.clamp_scan {
+            let shape = crate::indirect::batch::Shape { scan: true, ..crate::indirect::batch::Shape::OLD };
+            match crate::indirect::batch_shaped_for(&self.device, shape) {
+                Ok((root, pso)) => {
+                    self.roots.insert(edit::SCAN_CLAMP, root);
+                    self.pipelines.insert(edit::SCAN_CLAMP, pso);
+                    report.notes.push(format!("--clamp-scan: {scanned} batched clamps run by the pass of one group"));
+                }
+                Err(e) => report.notes.push(format!("--clamp-scan failed: {e}")),
+            }
+        }
+
+        if let Some(dwords) = o.ambient_depth {
+            report.notes.push(format!("--ambient-depth: the stand-in's depth at {dwords} dwords, {deepened} times"));
+        }
+        if (o.ambient.is_some() || reflect.is_some())
+            && let Err(e) = self.make_skies()
+        {
+            report.notes.push(format!("--ambient/--reflect: no sky shares' buffer: {e:#}"));
+        }
+        match o.ambient {
+            Some(edit::AmbientEdit { old: true, .. }) => report.notes.push(format!("--ambient: the capture's stand-in for the diffuse light with that share, {replaced} times")),
+            Some(_) => match self.make_ambient() {
+                Ok(()) => report.notes.push(format!("--ambient: this build's stand-in for the diffuse light in place of the capture's, {replaced} times")),
+                Err(e) => report.notes.push(format!("--ambient failed: {e:#}")),
+            },
+            None => {}
+        }
+        if let Some((ambient, resolves, _)) = &reflect {
+            match self.make_reflect() {
+                Ok(()) => report.notes.push(format!(
+                    "--reflect: the stand-in after {reflected} executions of {} pipelines (cells #{}, points #{}, {}x{})",
+                    resolves.len(),
+                    ambient.cells,
+                    ambient.points,
+                    ambient.size[0],
+                    ambient.size[1]
+                )),
+                Err(e) => report.notes.push(format!("--reflect failed: {e:#}")),
+            }
+        }
         if o.skip_hash_passes {
             report
                 .notes
@@ -2150,6 +2728,102 @@ impl Player {
             ));
         }
         out
+    }
+
+    /// What lists edited by [`edit::reflect`] name: the passes and the sky
+    /// shares' buffer.
+    fn make_reflect(&mut self) -> Result<()> {
+        let (root, sky, mirror) = crate::ambient::reflect_pipelines(&self.device)?;
+        self.roots.insert(edit::REFLECT_ROOT, root);
+        self.pipelines.insert(edit::REFLECT_SKY, sky);
+        self.pipelines.insert(edit::REFLECT_MIRROR, mirror);
+        Ok(())
+    }
+
+    /// What lists edited by [`edit::ambient`] name: this build's passes.
+    fn make_ambient(&mut self) -> Result<()> {
+        let (root, passes) = crate::ambient::ambient_pipelines(&self.device)?;
+        self.roots.insert(edit::AMBIENT_ROOT, root);
+        for (id, pso) in edit::AMBIENT_PASSES.into_iter().zip(passes) {
+            self.pipelines.insert(id, pso);
+        }
+        Ok(())
+    }
+
+    /// What the stand-in for the diffuse light found in the run: the title's
+    /// own light (`crate::ambient::TITLE_AT` in the probe's sums), the places
+    /// it was taken from, and the screen's slow mean in the cells.
+    fn ambient_found(&mut self) -> Result<Option<String>> {
+        let Some(ambient) = edit::find_ambient(self.commands.iter().map(Vec::as_slice)) else {
+            return Ok(None);
+        };
+        let (Some(stats), Some(cells), Some(points)) =
+            (self.contents(ambient.stats)?, self.contents(ambient.cells)?, self.contents(ambient.points)?)
+        else {
+            return Ok(None);
+        };
+        let word = |b: &[u8], at: usize| b.get(at..at + 4).map_or(0, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+        let float = |b: &[u8], at: usize| f32::from_bits(word(b, at));
+        let luma = |rgb: [f32; 3]| 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        let title = float(&stats, crate::ambient::TITLE_AT);
+        let places = word(&stats, crate::ambient::TITLE_AT + 4);
+        let scale = float(&stats, crate::ambient::SCALE_AT);
+        let at = crate::ambient::CELLS_AT as usize * 16;
+        let shown = luma([0, 4, 8].map(|o| float(&cells, at + o)));
+        // The sky probe's light as the reflections' passes found it (the
+        // sky-lit test; its fourth word 0: not read).
+        let probe = [0, 4, 8].map(|o| float(&stats, crate::ambient::PROBE_AT + o));
+        let probe_read = float(&stats, crate::ambient::PROBE_AT + 12) > 0.0;
+        let probe = if probe_read {
+            format!(
+                "; the sky probe's light {:.4} {:.4} {:.4} (luminance {:.4}), the title's own light against it {:.4}",
+                probe[0],
+                probe[1],
+                probe[2],
+                luma(probe),
+                title / luma(probe).max(1e-6)
+            )
+        } else {
+            "; the sky probe not read".to_owned()
+        };
+        // The fill light the points have (the mean of each channel, the
+        // fourth part of each of their three float4s), away from the bright
+        // region the replayer may add (cells 40-45 x 14-17 of 64x36: points
+        // 100-115 x 35-50 of 160x90) and next to it.
+        let (mut away, mut near) = ((0.0, 0u32), (0.0, 0u32));
+        for y in 0..90usize {
+            for x in 0..160usize {
+                let p = (y * 160 + x) * 48;
+                let l = luma([12, 28, 44].map(|o| float(&points, p + o)));
+                let inside = (100..116).contains(&x) && (35..51).contains(&y);
+                let by = (92..124).contains(&x) && (27..59).contains(&y);
+                let to = if inside { continue } else if by { &mut near } else { &mut away };
+                to.0 += f64::from(l);
+                to.1 += 1;
+            }
+        }
+        let mean = |(sum, n): (f64, u32)| sum / f64::from(n.max(1));
+        Ok(Some(format!(
+            "the title's own light (median of its diffuse resolve) {title:.4} from {places} places; the screen's slow mean {shown:.4}; ratio {:.3}; \
+             the cells scaled by {scale:.3}; fill light at the points {:.5} away from the bright region's place, {:.5} next to it{probe}",
+            title / shown.max(1e-6),
+            mean(away),
+            mean(near)
+        )))
+    }
+
+    /// The sky shares' buffer of the stand-in's passes ([`edit::REFLECT_SKIES`]).
+    fn make_skies(&mut self) -> Result<()> {
+        let (res, _) = gpu::buffer(
+            &self.device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            crate::ambient::SKY_BYTES.next_multiple_of(64 << 10),
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        )?;
+        // SAFETY: a live buffer.
+        let va = unsafe { res.GetGPUVirtualAddress() };
+        self.objects.insert(edit::REFLECT_SKIES, Object { res, va, index: 0, subs: 1 });
+        Ok(())
     }
 
     /// What lists edited by [`edit::batch_clamps`] name: the pass, its
@@ -2201,7 +2875,8 @@ impl Player {
             let mut lists = Vec::new();
             for &l in s.lists.iter().filter(|&&l| l != MISSING) {
                 let cmds = self.commands[l as usize].clone();
-                let found = edit::find_clamps(&cmds, &psos, &mut next);
+                let size = |id: u32| self.objects.get(&id).map_or(0, |o| self.frame.resources[o.index].desc.width);
+                let found = edit::find_clamps(&cmds, &psos, &mut next, &size);
                 lists.push(edit::keep_clamped(cmds, &found)?);
                 clamps.push(found);
             }
@@ -2241,7 +2916,7 @@ impl Player {
             .map(|c| {
                 2 + if o.detailed {
                     c.iter()
-                        .filter(|c| c.works() || matches!(c, Cmd::Barriers { .. }))
+                        .filter(|c| c.works() || c.is_barrier())
                         .count()
                 } else {
                     0
@@ -2319,7 +2994,7 @@ impl Player {
         // Between submissions that are sent as one: everything waits. A list
         // each: one cannot stand twice in a submission.
         let mut joints = Vec::new();
-        if o.one_submit {
+        if o.one_submit || o.join_quiet || o.join_parts > 1 {
             for _ in 0..2 * submits.len() {
                 let open = self.plain_list()?;
                 // SAFETY: an open list.
@@ -2538,12 +3213,12 @@ impl Player {
                 // SAFETY: an open list.
                 unsafe { self.wait_for_all(list) };
             }
-            let timed = c.works() || matches!(c, Cmd::Barriers { .. });
+            let timed = c.works() || c.is_barrier();
             if timed && let Some((heap, next)) = &mut stamp {
                 // SAFETY: as above.
                 unsafe { list.EndQuery(*heap, D3D12_QUERY_TYPE_TIMESTAMP, **next) };
                 let category = match c {
-                    Cmd::Barriers { .. } => "barriers",
+                    Cmd::Barriers { .. } | Cmd::Enhanced { .. } => "barriers",
                     Cmd::Dispatch { .. } if clamps.contains(&bound) => "argument clamps (ours)",
                     Cmd::Dispatch { .. } if compares.contains(&bound) => {
                         "hash and compare passes (ours)"
@@ -2771,6 +3446,7 @@ impl Player {
                         all.iter().filter_map(|b| self.barrier(b)).collect();
                     barriers(l, &all);
                 }
+                Cmd::Enhanced { globals, buffers, textures } => self.enhanced(l, globals, buffers, textures),
                 Cmd::Heaps { heaps } => {
                     let all: Vec<Option<ID3D12DescriptorHeap>> = heaps
                         .iter()
@@ -2990,6 +3666,100 @@ impl Player {
         }
     }
 
+    /// An enhanced `Barrier` call as recorded; barriers of resources that
+    /// were not made are left out, and on a list that does not take them,
+    /// all wait for everything (a full barrier of the legacy kind).
+    ///
+    /// # Safety
+    /// An open list.
+    unsafe fn enhanced(
+        &self,
+        l: &ID3D12GraphicsCommandList,
+        globals: &[[u32; 4]],
+        buffers: &[wire::BufferBarrier],
+        textures: &[wire::TextureBarrier],
+    ) {
+        let Ok(l7) = l.cast::<ID3D12GraphicsCommandList7>() else {
+            // SAFETY: the caller's.
+            unsafe { barriers(l, &[uav_barrier(None), alias()]) };
+            return;
+        };
+        let global: Vec<D3D12_GLOBAL_BARRIER> = globals
+            .iter()
+            .map(|g| D3D12_GLOBAL_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC(g[0] as i32),
+                SyncAfter: D3D12_BARRIER_SYNC(g[1] as i32),
+                AccessBefore: D3D12_BARRIER_ACCESS(g[2] as i32),
+                AccessAfter: D3D12_BARRIER_ACCESS(g[3] as i32),
+            })
+            .collect();
+        // SAFETY: borrowed pointers the barriers never release.
+        let borrowed = |res: &ID3D12Resource| unsafe { std::mem::transmute_copy(res) };
+        let buffer: Vec<D3D12_BUFFER_BARRIER> = buffers
+            .iter()
+            .filter_map(|b| {
+                Some(D3D12_BUFFER_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(b.sync[0] as i32),
+                    SyncAfter: D3D12_BARRIER_SYNC(b.sync[1] as i32),
+                    AccessBefore: D3D12_BARRIER_ACCESS(b.access[0] as i32),
+                    AccessAfter: D3D12_BARRIER_ACCESS(b.access[1] as i32),
+                    pResource: borrowed(self.resource(b.res)?),
+                    Offset: b.offset,
+                    Size: b.size,
+                })
+            })
+            .collect();
+        let texture: Vec<D3D12_TEXTURE_BARRIER> = textures
+            .iter()
+            .filter_map(|t| {
+                Some(D3D12_TEXTURE_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(t.sync[0] as i32),
+                    SyncAfter: D3D12_BARRIER_SYNC(t.sync[1] as i32),
+                    AccessBefore: D3D12_BARRIER_ACCESS(t.access[0] as i32),
+                    AccessAfter: D3D12_BARRIER_ACCESS(t.access[1] as i32),
+                    LayoutBefore: D3D12_BARRIER_LAYOUT(t.layout[0] as i32),
+                    LayoutAfter: D3D12_BARRIER_LAYOUT(t.layout[1] as i32),
+                    pResource: borrowed(self.resource(t.res)?),
+                    Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                        IndexOrFirstMipLevel: t.subs[0],
+                        NumMipLevels: t.subs[1],
+                        FirstArraySlice: t.subs[2],
+                        NumArraySlices: t.subs[3],
+                        FirstPlane: t.subs[4],
+                        NumPlanes: t.subs[5],
+                    },
+                    Flags: D3D12_TEXTURE_BARRIER_FLAGS(t.flags as i32),
+                })
+            })
+            .collect();
+        let mut groups = Vec::new();
+        if !global.is_empty() {
+            groups.push(D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: global.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: global.as_ptr() },
+            });
+        }
+        if !buffer.is_empty() {
+            groups.push(D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: buffer.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: buffer.as_ptr() },
+            });
+        }
+        if !texture.is_empty() {
+            groups.push(D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: texture.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: texture.as_ptr() },
+            });
+        }
+        if !groups.is_empty() {
+            // SAFETY: the caller's list; the barriers outlive the call.
+            unsafe { l7.Barrier(&groups) };
+        }
+    }
+
     fn barrier(&self, b: &Barrier) -> Option<D3D12_RESOURCE_BARRIER> {
         Some(match b {
             Barrier::Transition {
@@ -3043,16 +3813,68 @@ impl Player {
     fn send(&mut self, s: &Sends, o: &Options) -> Result<Vec<u64>> {
         let cast = |l: &ID3D12GraphicsCommandList| l.cast::<ID3D12CommandList>().map(Some);
         let mut submissions: Vec<Vec<Option<ID3D12CommandList>>> = Vec::new();
-        for (delta, lists) in &s.steps {
+        // What each list sent is, for `--wait-lists`.
+        let mut names: Vec<String> = Vec::new();
+        let mut place = 0;
+        // With `join_quiet`: whether the last submission may take the next
+        // one's lists (it is the title's, not copies of ours), and the joints
+        // used so far.
+        let (mut open, mut joint) = (false, 0);
+        for (i, (delta, lists)) in s.steps.iter().enumerate() {
             if let Some(d) = delta {
                 submissions.push(vec![cast(&d.list)?]);
+                names.push(format!("the copies before submission {i}"));
+                open = false;
             }
+            if lists.is_empty() {
+                continue;
+            }
+            let joins = o.join_quiet && open && !submissions.is_empty() && joint < s.joints.len();
             let mut all = Vec::new();
+            if joins {
+                all.push(cast(&s.joints[joint].1)?);
+                names.push(format!("a full wait before submission {i}"));
+                joint += 1;
+            }
             for l in lists {
                 all.push(cast(&l.list)?);
+                names.push(format!("list {place} (submission {i})"));
+                place += 1;
             }
-            if !all.is_empty() {
-                submissions.push(all);
+            match submissions.last_mut() {
+                Some(last) if joins => last.extend(all),
+                _ => submissions.push(all),
+            }
+            open = true;
+        }
+        if o.join_parts > 0 {
+            // Rebuilt from the steps: per group, each submission's copies and
+            // lists, a full wait before all but the first. (The host puts
+            // the copies of parts prepared together in front of the first;
+            // here they stay where they were, behind the wait: copies moved
+            // ahead of the lists before them would be overwritten by them.)
+            submissions.clear();
+            let mut joint = 0;
+            for group in s.steps.chunks(o.join_parts as usize) {
+                let mut all = Vec::new();
+                for (delta, lists) in group {
+                    if delta.is_none() && lists.is_empty() {
+                        continue;
+                    }
+                    if !all.is_empty() && let Some(j) = s.joints.get(joint) {
+                        all.push(cast(&j.1)?);
+                        joint += 1;
+                    }
+                    if let Some(d) = delta {
+                        all.push(cast(&d.list)?);
+                    }
+                    for l in lists {
+                        all.push(cast(&l.list)?);
+                    }
+                }
+                if !all.is_empty() {
+                    submissions.push(all);
+                }
             }
         }
         if o.one_submit {
@@ -3067,6 +3889,42 @@ impl Player {
             }
             submissions = vec![all];
         }
+        // With the debug layer, lists it found wrong as they were made are
+        // not sent: an invalid command can hang this card past recovery.
+        // Shaders that read a texture in another state or layout than the
+        // view's (GPU-based validation) read what the card holds: the title
+        // does that too, and it hangs nothing. Said, and the rest goes on.
+        let errors = |player: &Player| {
+            let said = player.info.as_ref().map(debug_messages).unwrap_or_default();
+            // So do shaders that use a view of the one kind as the other
+            // (a view of a buffer or texture either way: the same memory).
+            // (As the shader runs, or, for ranges that are not volatile, as
+            // the table is set.)
+            let views = |m: &str| {
+                (m.contains("Descriptor type doesn't match") || m.contains("have mismatching types"))
+                    && m.contains("SRV")
+                    && m.contains("UAV")
+            };
+            let (tolerated, fatal): (Vec<String>, Vec<String>) = said
+                .into_iter()
+                .partition(|m| {
+                    (m.contains("GPU-BASED VALIDATION") && m.contains("Incompatible"))
+                        || views(m)
+                        // Data the root signature says is static, changed
+                        // while bound: the title's root signatures say so of
+                        // what it writes (the driver may keep what it read).
+                        || m.contains("DATA_STATIC")
+                });
+            for m in tolerated {
+                tracing::warn!("{m}");
+            }
+            fatal
+        };
+        let said = errors(self);
+        if !said.is_empty() {
+            bail!("the debug layer found errors in the lists made, so none was sent: {}", said.join("; "));
+        }
+        let mut sent = 0;
         // SAFETY: closed lists whose last run has finished.
         unsafe {
             for all in &submissions {
@@ -3082,16 +3940,30 @@ impl Player {
                 }
                 for l in all {
                     self.worker.queue.ExecuteCommandLists(std::slice::from_ref(l));
-                    self.worker.idle()?;
+                    if let Err(e) = self.worker.idle() {
+                        return Err(anyhow!(e).context(format!("the card was lost in {}{}", names.get(sent).map_or("a list", String::as_str), self.lost())));
+                    }
+                    // (Errors found as it was sent: the rest is not sent.)
+                    let said = errors(self);
+                    if !said.is_empty() {
+                        bail!("the debug layer found errors sending {}, so the rest was not sent: {}", names.get(sent).map_or("a list", String::as_str), said.join("; "));
+                    }
+                    sent += 1;
                 }
             }
             self.worker
                 .queue
                 .ExecuteCommandLists(&[cast(&s.resolve.1)?]);
         }
-        self.worker
-            .idle()
-            .context("the card was lost running the frame")?;
+        if let Err(e) = self.worker.idle() {
+            return Err(anyhow!(e).context(format!("the card was lost running the frame{}", self.lost())));
+        }
+        // What the debug layer said as the lists ran (states it checks when
+        // they are sent) goes to the report, not to the next run's check.
+        if let Some(q) = &self.info {
+            let said = debug_messages(q);
+            self.said.extend(said);
+        }
         // SAFETY: the mapping of `count` resolved timestamps.
         Ok(unsafe { std::slice::from_raw_parts(s.data as *const u64, s.count as usize) }.to_vec())
     }
@@ -3114,13 +3986,30 @@ impl Player {
             ..Default::default()
         };
         self.set_merging(o.merge)?;
-        let clamps = if o.skip_clamps {
+        let clamps = if o.skip_clamps || o.join_clamps {
             self.clamp_results(&mut report)?
         } else {
             Vec::new()
         };
         let submits = self.edited(o, &mut report, &clamps);
-        Ok((self.build(&submits, o)?, report))
+        let built = self.build(&submits, o)?;
+        if o.join_quiet {
+            // As `send` joins them.
+            let (mut open, mut joined) = (false, 0);
+            for (delta, lists) in &built.steps {
+                open &= delta.is_none();
+                if lists.is_empty() {
+                    continue;
+                }
+                joined += usize::from(open);
+                open = true;
+            }
+            report.notes.push(format!(
+                "--join-quiet: {joined} of {} submissions joined to the one before (no copies of what the CPU wrote between them)",
+                built.steps.len()
+            ));
+        }
+        Ok((built, report))
     }
 
     /// One run of the frame, noted in the report; its timestamps.
@@ -3171,7 +4060,15 @@ impl Player {
             report.notes.extend(notes);
         }
         self.picture(o, &mut report)?;
+        if o.ambient.is_some() || o.reflect.is_some() {
+            match self.ambient_found() {
+                Ok(Some(found)) => report.notes.push(format!("--ambient/--reflect: {found}")),
+                Ok(None) => report.notes.push("--ambient: the capture has no stand-in for the indirect light".into()),
+                Err(e) => report.notes.push(format!("--ambient: not read back: {e:#}")),
+            }
+        }
         if let Some(q) = &self.info {
+            report.notes.extend(std::mem::take(&mut self.said));
             report.notes.extend(debug_messages(q));
         }
         Ok(report)
@@ -3236,6 +4133,47 @@ impl Player {
                 (ms, n, name)
             })
             .collect();
+        // By list: its time, and of the last loop, its pipelines' shares.
+        let lists: Vec<&Built> = built.steps.iter().flat_map(|(_, l)| l).collect();
+        let mut by_list: Vec<(usize, f64, String)> = lists
+            .iter()
+            .enumerate()
+            .map(|(place, l)| {
+                let ms: Vec<f64> = loops
+                    .iter()
+                    .map(|s| s[l.last as usize].saturating_sub(s[l.first as usize]) as f64 * 1e3 / self.frequency)
+                    .collect();
+                let mut shares: HashMap<u32, f64> = HashMap::new();
+                if let Some(s) = loops.last() {
+                    let mut before = s[l.first as usize];
+                    for &(at, _, pso) in &l.stamps {
+                        let t = s[at].saturating_sub(before) as f64 * 1e3 / self.frequency;
+                        before = before.max(s[at]);
+                        *shares.entry(pso).or_default() += t;
+                    }
+                }
+                let mut shares: Vec<(u32, f64)> = shares.into_iter().filter(|s| s.0 != NONE).collect();
+                shares.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let what: Vec<String> = shares
+                    .iter()
+                    .take(2)
+                    .map(|&(pso, t)| {
+                        let p = self.frame.pipelines.iter().find(|p| p.id == pso);
+                        let named = p.map(|p| self.program_names(p).join(" + ")).unwrap_or_default();
+                        let name = match (named.is_empty(), p) {
+                            (false, _) => named,
+                            (true, Some(p)) => p.name.clone(),
+                            (true, None) => format!("#{}", pso & !COPY_TO),
+                        };
+                        format!("{t:.2} {name}")
+                    })
+                    .collect();
+                (place, median(&ms), what.join("; "))
+            })
+            .collect();
+        by_list.sort_by(|a, b| b.1.total_cmp(&a.1));
+        by_list.truncate(o.top);
+        report.lists = by_list;
     }
 
     /// The presented picture as it is now: dB against the recorded one,
@@ -3437,6 +4375,61 @@ fn alias() -> D3D12_RESOURCE_BARRIER {
     }
 }
 
+/// The heap flags a heap or committed resource of the capture is made with
+/// again: without those a replay has no use for (sharing, display, not
+/// zeroed) and without `CREATE_NOT_RESIDENT`. The host layer makes its
+/// memory not resident and then resident on a queue of its own
+/// (`host::not_resident`, `VICTORY_WAIT_RESIDENT`); the replay made such
+/// memory as recorded and never resident, so the first copy of the
+/// capture's contents into it (a 3840x2160 target) was a page fault, which
+/// hangs this card, and lost it before a line was printed.
+fn heap_flags(recorded: i32) -> D3D12_HEAP_FLAGS {
+    let drop = D3D12_HEAP_FLAG_SHARED.0
+        | D3D12_HEAP_FLAG_ALLOW_DISPLAY.0
+        | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER.0
+        | D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT.0
+        | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED.0;
+    D3D12_HEAP_FLAGS(recorded & !drop)
+}
+
+/// Copies a resource into its copy to restore from (`save`), or back. A
+/// texture's copy in `flat` is a buffer of its subresources as
+/// `GetCopyableFootprints` lays them out.
+///
+/// # Safety
+/// An open list; the resources in the states of copies.
+unsafe fn master_copy(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    o: &Object,
+    desc: &wire::Desc,
+    master: &ID3D12Resource,
+    flat: bool,
+    save: bool,
+) {
+    // SAFETY: the caller's.
+    unsafe {
+        if !flat {
+            if save {
+                list.CopyResource(master, &o.res);
+            } else {
+                list.CopyResource(&o.res, master);
+            }
+            return;
+        }
+        let (all, _) = gpu::footprints(device, &gpu::to_desc(desc), 0, o.subs);
+        for (i, f) in all.into_iter().enumerate() {
+            let sub = gpu::sub_location(&o.res, i as u32);
+            let laid = gpu::placed_location(master, f);
+            if save {
+                list.CopyTextureRegion(&laid, 0, 0, 0, &sub, None);
+            } else {
+                list.CopyTextureRegion(&sub, 0, 0, 0, &laid, None);
+            }
+        }
+    }
+}
+
 fn read_at(file: &File, mut to: &mut [u8], mut at: u64) -> std::io::Result<()> {
     while !to.is_empty() {
         let n = file.seek_read(to, at)?;
@@ -3540,6 +4533,23 @@ fn debug_messages(q: &ID3D12InfoQueue) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_are_named() {
+        let names = read_names("0873f80dd84a3c5c compute CS_RaytraceShadows_Mixed traces\nab mesh MS_Ped\n\nbad\n");
+        assert_eq!(names["0873f80dd84a3c5c"], "CS_RaytraceShadows_Mixed (traces)");
+        assert_eq!(names["ab"], "MS_Ped");
+        assert_eq!(names.len(), 2);
+    }
+
+    #[test]
+    fn memory_is_made_resident() {
+        // As the host layer makes its targets (renderer, wait for residency).
+        let host = D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT.0;
+        assert_eq!(heap_flags(host), D3D12_HEAP_FLAG_NONE);
+        let kept = D3D12_HEAP_FLAG_DENY_BUFFERS.0 | D3D12_HEAP_FLAG_ALLOW_SHADER_ATOMICS.0;
+        assert_eq!(heap_flags(kept | host | D3D12_HEAP_FLAG_SHARED.0).0, kept);
+    }
 
     #[test]
     fn captures_are_found() {

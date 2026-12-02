@@ -44,6 +44,19 @@ pub(crate) fn on(bit: u32) -> bool {
     BITS.load(Relaxed) >> bit & 1 != 0
 }
 
+/// The switches that are on now, a bit each (0 without `VICTORY_AB`).
+pub(crate) fn bits() -> u32 {
+    BITS.load(Relaxed)
+}
+
+/// What `bits` says of each switch that changes: `VICTORY_X 1 VICTORY_Y 0`
+/// (empty without `VICTORY_AB`).
+pub(crate) fn label(bits: u32) -> String {
+    asked().map_or_else(String::new, |asked| {
+        asked.switches.iter().enumerate().map(|(n, s)| format!("{s} {}", bits >> n & 1)).collect::<Vec<_>>().join(" ")
+    })
+}
+
 /// What the run has seen of the phase under way.
 struct Phase {
     started: std::time::Instant,

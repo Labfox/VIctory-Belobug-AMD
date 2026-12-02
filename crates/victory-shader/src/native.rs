@@ -58,10 +58,24 @@
 //!             u16 maximum primitives, u8 user SGPRs, u8 output topology
 //!             (2 triangles); code follows at E+0x45c
 //! record +0x4c u32 LDS bytes (`lds_byte_size`; mesh programs read it here)
+//! GS  E+0x150 outputs as VS (32 of 6 B), E+0x210 count; E+0x27c u32
+//!             dwords of one primitive's output (maximum vertices times
+//!             vertex dwords), E+0x284 u32 maximum vertices, E+0x28c u32
+//!             dwords per output vertex (4 per output row)
 //! ```
 //!
 //! Rows are registers of the container's signature parts (`ISG1`, `OSG1`).
-//! Merged stages keep their stage data in another layout (not read).
+//! The other merged stages (LS, HS, ES) keep their stage data in another
+//! layout (not read).
+//!
+//! The geometry stage (GS slot) is the second half of the console's merged
+//! ES+GS hardware stage: the vertex container's ES program writes each
+//! vertex's outputs to LDS (row r at dwords 4r..4r+3 of the vertex's item)
+//! and jumps to it; it reads them back at the vertex offsets the hardware
+//! passes in v0 (vertices 0 and 1, 16 bits each, in dwords) and v1 (vertex
+//! 2), writes its output vertices to LDS (vertex k at dword k times the
+//! vertex dwords, row r at 4r there) and counts them with `s_sendmsg`
+//! GS emit and cut. See [`NativeProgram::patched_code`] and `io`.
 //!
 //! Kind 0x0c holds the same `FSSM` blob unpacked.
 //! Other kinds seen: 0x07 program header + bitcode (or a stub when stripped),
@@ -124,6 +138,9 @@ const CS_THREADS: usize = 0x28;
 const RECORD_LDS: usize = 0x4c;
 const MS_CLIP_CNTL: usize = 0x194;
 const MS_INFO: usize = 0x448;
+const GS_PRIMITIVE_DWORDS: usize = 0x27c;
+const GS_MAX_VERTICES: usize = 0x284;
+const GS_VERTEX_DWORDS: usize = 0x28c;
 const FSPX_VERSION: u32 = 1;
 const FSPX_HEADER: usize = 0x10;
 const FSPX_PACKET: u32 = 0;
@@ -184,8 +201,18 @@ impl NativeProgram {
     /// The code with each render target's export patched for its full
     /// 32-bit format, so exports carry the shader's values unconverted (as
     /// the console does at pipeline creation for that format).
+    ///
+    /// A geometry program ([`HwStage::Gs`]) is patched for running one
+    /// primitive per host invocation ([`gs_patches`]).
     pub fn patched_code(&self) -> Vec<u8> {
         let mut code = self.code.clone();
+        if self.stage == HwStage::Gs {
+            for (at, words) in gs_patches(&code, self.wave64) {
+                for (i, word) in words.iter().enumerate() {
+                    code[at + 4 * i..at + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
+                }
+            }
+        }
         if let StageIo::Ps { patches, .. } = &self.io {
             for p in patches {
                 let at = p.offset as usize * 4;
@@ -196,6 +223,148 @@ impl NativeProgram {
         }
         code
     }
+}
+
+/// `s_mov_b32 s<d>, 0`, `s_mov_b64 s[d:d+1], 0` and the like (SOP1).
+fn sop1(op: u32, dst: u8, src: u8) -> u32 {
+    0xBE80_0000 | u32::from(dst) << 16 | op << 8 | u32::from(src)
+}
+const S_MOV_B32: u32 = 3;
+const S_MOV_B64: u32 = 4;
+const S_NOP: u32 = 0xBF80_0000;
+/// Operand codes: inline 0 and -1, `exec`.
+const ZERO: u8 = 128;
+const ALL_ONES: u8 = 193;
+const EXEC_LO: u8 = 126;
+
+/// The patches (byte offset, replacement dwords) that make a geometry
+/// program ([`HwStage::Gs`]) run one primitive per host invocation, each a
+/// whole wave's worth of the console's:
+///
+/// - the merged stage's prologue `s_bfe sN, s3, 8 bits at 8` (the wave's GS
+///   lanes), `s_bfm_b64 exec, sN, 0`, `s_cselect_b64 exec, -1, exec` sets
+///   EXEC to every lane: `s_mov_b64 exec, -1`, and the select goes;
+/// - the scalar loads through the driver's table at user-data dwords 0-1
+///   (`s8`, `s9 & 0xff`; at byte 0xb8 the offset of the GS's output ring in
+///   LDS) read 0: the host keeps a geometry program's outputs in its own
+///   registers, so the offset only names where they start.
+///
+/// The scan follows the code in order up to its first branch, where the
+/// compiler puts both.
+pub fn gs_patches(code: &[u8], wave64: bool) -> Vec<(usize, Vec<u32>)> {
+    use crate::gfx10::{Encoding, Fields, Operand};
+    let Ok(list) = crate::gfx10::decode(code) else {
+        return Vec::new();
+    };
+    #[derive(Clone, Copy, PartialEq)]
+    enum Origin {
+        /// User-data dword 0 (the table's low half).
+        Low,
+        /// User-data dword 1, and that masked to its low 8 bits.
+        High,
+        /// The wave's count of GS lanes.
+        Lanes,
+    }
+    let mut origin: [Option<Origin>; 106] = [None; 106];
+    origin[8] = Some(Origin::Low);
+    origin[9] = Some(Origin::High);
+    let mut out = Vec::new();
+    let mut exec_set = false;
+    for i in &list {
+        let name = i.name().unwrap_or("");
+        let fields = i.fields(wave64);
+        let scalar = |op: Option<&Operand>| match op {
+            Some(&Operand::Scalar { code, .. }) if code < 106 => Some(code),
+            _ => None,
+        };
+        match (&fields, name) {
+            (Fields::Sop { dst, src, .. }, _) => {
+                let d = scalar(dst.as_ref());
+                let from = |k: usize| scalar(src.get(k)).and_then(|s| origin[usize::from(s)]);
+                let new = match name {
+                    "s_mov_b32" => from(0),
+                    "s_and_b32" if matches!(src.get(1), Some(Operand::Literal(0xff))) => {
+                        from(0).filter(|o| *o == Origin::High)
+                    }
+                    "s_bfe_i32" | "s_bfe_u32"
+                        if scalar(src.first()) == Some(3)
+                            && matches!(src.get(1), Some(Operand::Literal(0x0008_0008))) =>
+                    {
+                        Some(Origin::Lanes)
+                    }
+                    "s_bfm_b64"
+                        if i.words.len() == 1
+                            && matches!(dst, Some(Operand::Scalar { code: EXEC_LO, .. }))
+                            && from(0) == Some(Origin::Lanes) =>
+                    {
+                        out.push((i.offset, vec![sop1(S_MOV_B64, EXEC_LO, ALL_ONES)]));
+                        exec_set = true;
+                        None
+                    }
+                    "s_cselect_b64"
+                        if exec_set
+                            && i.words.len() == 1
+                            && matches!(dst, Some(Operand::Scalar { code: EXEC_LO, .. })) =>
+                    {
+                        out.push((i.offset, vec![S_NOP]));
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(d) = d {
+                    origin[usize::from(d)] = new;
+                    // A 64-bit write sets the next register too.
+                    if name.ends_with("_b64") && usize::from(d) + 1 < origin.len() {
+                        origin[usize::from(d) + 1] = None;
+                    }
+                }
+            }
+            (
+                Fields::Smem {
+                    data: Some(Operand::Scalar { code: d, dwords }),
+                    base: Operand::Scalar { code: b, .. },
+                    ..
+                },
+                _,
+            ) if i.encoding == Encoding::Smem
+                && name.starts_with("s_load_dword")
+                && usize::from(*b) + 1 < origin.len()
+                && origin[usize::from(*b)] == Some(Origin::Low)
+                && origin[usize::from(*b) + 1] == Some(Origin::High) =>
+            {
+                let words = match dwords {
+                    1 => vec![sop1(S_MOV_B32, *d, ZERO), S_NOP],
+                    2 => vec![sop1(S_MOV_B64, *d, ZERO), S_NOP],
+                    4 => vec![sop1(S_MOV_B64, *d, ZERO), sop1(S_MOV_B64, *d + 2, ZERO)],
+                    _ => continue,
+                };
+                if i.words.len() == 2 {
+                    out.push((i.offset, words));
+                }
+                for k in 0..usize::from(*dwords) {
+                    if let Some(o) = origin.get_mut(usize::from(*d) + k) {
+                        *o = None;
+                    }
+                }
+            }
+            (Fields::Sopp { .. }, n) if n.starts_with("s_cbranch") || n == "s_branch" => break,
+            _ => {
+                // Any other scalar write ends what the register held.
+                if let Fields::Smem {
+                    data: Some(Operand::Scalar { code, dwords }),
+                    ..
+                } = fields
+                {
+                    for k in 0..usize::from(dwords) {
+                        if let Some(o) = origin.get_mut(usize::from(code) + k) {
+                            *o = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// What a semantic is, as the stage data names it.
@@ -284,6 +453,20 @@ pub enum StageIo {
     },
     Cs(ComputeIo),
     Ms(MeshIo),
+    Gs(GsIo),
+}
+
+/// A geometry program's output layout (the GS half of a merged ES+GS
+/// stage, see the module notes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GsIo {
+    /// Most vertices one invocation emits (`maxvertexcount`).
+    pub max_vertices: u32,
+    /// Dwords per output vertex in LDS: output row r at dword 4r.
+    pub vertex_dwords: u32,
+    /// Dwords of one invocation's output: `max_vertices * vertex_dwords`
+    /// in every program seen.
+    pub primitive_dwords: u32,
 }
 
 /// A mesh program's outputs and limits. It runs as one hardware NGG stage:
@@ -423,6 +606,142 @@ pub struct UsedResource {
     pub dwords: u8,
     pub user_data: u8,
     pub slot: u8,
+}
+
+/// What a program's record says besides what [`NativeProgram`] keeps: the
+/// float settings the program starts with and the descriptor loads the
+/// compiler noted. Read from the console compiler's own record (compared
+/// with its listings of small test programs):
+///
+/// ```text
+/// record +0x40 u8 hardware stage, u8 API stage, u8 ISA, u8 0
+///        +0x44 u32 float mode (MODE register bits 0-7: rounding in 0-3,
+///              f32 denormals in 4-5, f16/f64 denormals in 6-7)
+/// E+0x00 u32 flags: bit 0 DX10 clamp, bit 1 IEEE mode
+/// E+0x1c u64 descriptor-load header: u64 (unused, 0xDEADBEEF...), u64
+///        table, u32 table bytes, u32 (7 seen); 16-byte entries: u32 byte
+///        offset of the `s_load` in the code, u8 1, u8 class (0 SRV, 1 UAV,
+///        2 CBV, 3 sampler), u8 resource kind (DXIL's), u8 0, u32 register,
+///        u32 space
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgramNotes {
+    pub stage: HwStage,
+    /// MODE's float bits as the program starts (0xC0 for every program the
+    /// console compiler made in tests: round to nearest, f32 denormals
+    /// flushed, f16 and f64 denormals kept).
+    pub float_mode: u32,
+    /// The clamp bit makes NaN 0 (DX10 clamp).
+    pub dx10_clamp: bool,
+    pub ieee_mode: bool,
+    pub descriptor_loads: Vec<DescriptorLoad>,
+}
+
+/// A scalar load of one descriptor, as the console compiler notes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DescriptorLoad {
+    /// Byte offset of the `s_load_dword*` in the program's code.
+    pub at: u32,
+    /// 0 SRV, 1 UAV, 2 CBV, 3 sampler.
+    pub class: u8,
+    /// DXIL's resource kind: 1 Texture1D, 2 Texture2D, 3 Texture2DMS,
+    /// 4 Texture3D, 5 TextureCube, 6 Texture1DArray, 7 Texture2DArray,
+    /// 8 Texture2DMSArray, 9 TextureCubeArray, 10 TypedBuffer, 11 RawBuffer,
+    /// 12 StructuredBuffer, 13 CBuffer, 14 Sampler.
+    pub kind: u8,
+    pub register: u32,
+    pub space: u32,
+}
+
+/// DXIL's resource kind of a cube array view ([`DescriptorLoad::kind`]).
+pub const KIND_TEXTURE_CUBE_ARRAY: u8 = 9;
+
+const RECORD_FLOAT_MODE: usize = 0x44;
+const STAGE_FLAGS: usize = 0x00;
+const STAGE_LOADS: usize = 0x1c;
+const LOAD_ENTRY: usize = 16;
+const MAX_LOADS: usize = 4096;
+
+/// The [`ProgramNotes`] of each native program of a `DXIL` part, in the
+/// order of [`native_programs`]; empty for the PC layout and for `ACCC`
+/// parts. A record too short for a field leaves it at its default.
+pub fn program_notes(part: &[u8]) -> Result<Vec<ProgramNotes>, ShaderError> {
+    let mut out = Vec::new();
+    for blob in fssm_blobs(part)? {
+        out.extend(notes(&blob)?);
+    }
+    Ok(out)
+}
+
+fn notes(fssm: &[u8]) -> Result<Vec<ProgramNotes>, ShaderError> {
+    if fssm.get(0..4) != Some(b"FSSM") {
+        return Err(Malformed("native blob lacks FSSM magic"));
+    }
+    let payload = &fssm[FSSM_HEADER.min(fssm.len())..];
+    let mut out = Vec::new();
+    for (stage, at) in SLOTS {
+        let start = u64_at(payload, at)?;
+        if start == ABSENT {
+            continue;
+        }
+        let record = bytes(payload, start, RECORD_SIZE).ok_or(Malformed("FSSM record out of bounds"))?;
+        let stage_data = &payload[(start + RECORD_SIZE) as usize..];
+        let flags = u32_at(stage_data, STAGE_FLAGS).unwrap_or(0);
+        let mut descriptor_loads = Vec::new();
+        if let Ok(header) = u64_at(stage_data, STAGE_LOADS)
+            && let Some(h) = bytes(payload, header, 0x18)
+        {
+            let table = u64_at(h, 8)?;
+            let len = (u32_at(h, 16)? as usize).min(MAX_LOADS * LOAD_ENTRY);
+            if let Some(t) = bytes(payload, table, len as u64) {
+                for e in t.as_chunks::<LOAD_ENTRY>().0 {
+                    descriptor_loads.push(DescriptorLoad {
+                        at: le32(e, 0),
+                        class: e[5],
+                        kind: e[6],
+                        register: le32(e, 8),
+                        space: le32(e, 12),
+                    });
+                }
+            }
+        }
+        out.push(ProgramNotes {
+            stage,
+            float_mode: u32_at(record, RECORD_FLOAT_MODE)?,
+            dx10_clamp: flags & 1 != 0,
+            ieee_mode: flags & 2 != 0,
+            descriptor_loads,
+        });
+    }
+    Ok(out)
+}
+
+/// The unpacked `FSSM` blobs of a `DXIL` part.
+fn fssm_blobs(part: &[u8]) -> Result<Vec<std::borrow::Cow<'_, [u8]>>, ShaderError> {
+    if part.get(XDAT_OFFSET..XDAT_OFFSET + 4) != Some(b"XDAT") {
+        return Ok(Vec::new());
+    }
+    let count = u32_at(part, XDAT_OFFSET + 4)? as usize;
+    if count > MAX_XDAT_ENTRIES {
+        return Err(Malformed("implausible XDAT entry count"));
+    }
+    let mut out = Vec::new();
+    for i in 0..count {
+        let at = XDAT_OFFSET + 12 + 12 * i;
+        let kind = u32_at(part, at)?;
+        if kind != KIND_NATIVE && kind != KIND_NATIVE_RAW {
+            continue;
+        }
+        let offset = u32_at(part, at + 4)?.into();
+        let size = u32_at(part, at + 8)?.into();
+        let blob = bytes(part, offset, size).ok_or(Malformed("XDAT entry out of bounds"))?;
+        out.push(if kind == KIND_NATIVE_RAW {
+            std::borrow::Cow::Borrowed(blob)
+        } else {
+            std::borrow::Cow::Owned(unpack(blob)?)
+        });
+    }
+    Ok(out)
 }
 
 /// The native programs in a `DXIL` part's data, or in an `ACCC` part's
@@ -745,6 +1064,9 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
                 ],
             }),
             HwStage::Ms => ms_io(stage_data, u32_at(record, RECORD_LDS)?)?,
+            // (Stage data too short to hold it leaves the program without:
+            // it then does not translate, as before the layout was read.)
+            HwStage::Gs => gs_io(stage_data).map_or(StageIo::None, StageIo::Gs),
             _ => StageIo::None,
         };
         out.push(NativeProgram {
@@ -771,6 +1093,7 @@ pub fn fssm(p: &NativeProgram) -> Vec<u8> {
         HwStage::Ps => PS_PATCHES + MRTS * PATCH_BYTES,
         HwStage::Ms => MS_INFO + 8,
         HwStage::Cs => CS_THREADS + 12,
+        HwStage::Gs => GS_VERTEX_DWORDS + 4,
         _ => VS_OUTPUT_COUNT + 4,
     };
     let record = HEAD;
@@ -855,6 +1178,11 @@ pub fn fssm(p: &NativeProgram) -> Vec<u8> {
             for (i, n) in cs.threads.iter().enumerate() {
                 put32(&mut out, e + CS_THREADS + 4 * i, *n);
             }
+        }
+        StageIo::Gs(gs) => {
+            put32(&mut out, e + GS_PRIMITIVE_DWORDS, gs.primitive_dwords);
+            put32(&mut out, e + GS_MAX_VERTICES, gs.max_vertices);
+            put32(&mut out, e + GS_VERTEX_DWORDS, gs.vertex_dwords);
         }
         StageIo::None => {}
     }
@@ -1022,6 +1350,14 @@ fn ms_io(data: &[u8], lds_bytes: u32) -> Result<StageIo, ShaderError> {
         topology: info[7],
         lds_bytes,
     }))
+}
+
+fn gs_io(data: &[u8]) -> Result<GsIo, ShaderError> {
+    Ok(GsIo {
+        max_vertices: u32_at(data, GS_MAX_VERTICES)?,
+        vertex_dwords: u32_at(data, GS_VERTEX_DWORDS)?,
+        primitive_dwords: u32_at(data, GS_PRIMITIVE_DWORDS)?,
+    })
 }
 
 /// For entries already sized by `as_chunks`.
@@ -1329,6 +1665,48 @@ mod tests {
         assert!(matches!(p.io, StageIo::Ms(_)));
     }
 
+    /// The float mode, the clamp and IEEE bits and the descriptor-load notes
+    /// at the places the console compiler's listings put them.
+    #[test]
+    fn reads_program_notes() {
+        let mut blob = fssm(&[(HwStage::Ps, &PS_CODE)]);
+        let record = FSSM_HEADER + u64_at(&blob, FSSM_HEADER + slot(HwStage::Ps)).unwrap() as usize;
+        let stage = stage_data_at(&blob, HwStage::Ps);
+        blob[record + RECORD_FLOAT_MODE..][..4].copy_from_slice(&0xC0u32.to_le_bytes());
+        blob[stage + STAGE_FLAGS..][..4].copy_from_slice(&1u32.to_le_bytes());
+        // The header and two entries at the end of the payload.
+        let header = (blob.len() - FSSM_HEADER) as u64;
+        blob[stage + STAGE_LOADS..][..8].copy_from_slice(&header.to_le_bytes());
+        blob.extend_from_slice(&ABSENT.to_le_bytes());
+        blob.extend_from_slice(&(header + 0x18).to_le_bytes());
+        blob.extend_from_slice(&32u32.to_le_bytes());
+        blob.extend_from_slice(&7u32.to_le_bytes());
+        for (at, class, kind, register) in [(0x54u32, 0u8, 9u8, 1u32), (0x5c, 3, 14, 0)] {
+            blob.extend_from_slice(&at.to_le_bytes());
+            blob.extend_from_slice(&[1, class, kind, 0]);
+            blob.extend_from_slice(&register.to_le_bytes());
+            blob.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let payload = (blob.len() - FSSM_HEADER) as u64;
+        blob[8..16].copy_from_slice(&payload.to_le_bytes());
+        let notes = program_notes(&part(&[(KIND_NATIVE, &xbch(&blob))])).unwrap();
+        assert_eq!(
+            notes,
+            vec![ProgramNotes {
+                stage: HwStage::Ps,
+                float_mode: 0xC0,
+                dx10_clamp: true,
+                ieee_mode: false,
+                descriptor_loads: vec![
+                    DescriptorLoad { at: 0x54, class: 0, kind: KIND_TEXTURE_CUBE_ARRAY, register: 1, space: 0 },
+                    DescriptorLoad { at: 0x5c, class: 3, kind: 14, register: 0, space: 0 },
+                ],
+            }]
+        );
+        // The program itself reads as before.
+        assert_eq!(native_programs(&part(&[(KIND_NATIVE, &xbch(&blob))])).unwrap().len(), 1);
+    }
+
     #[test]
     fn compute_dispatch_settings() {
         // 5 user SGPRs, group id x and y, thread ids in v0-v1, 1 KiB LDS.
@@ -1438,6 +1816,102 @@ mod tests {
         let mut bad_adler = good.clone();
         *bad_adler.last_mut().unwrap() ^= 1;
         assert!(unpack(&bad_adler).is_err());
+    }
+
+    /// A geometry program's stage data gives its output layout; stage data
+    /// too short for it leaves the program without (it does not translate).
+    #[test]
+    fn reads_geometry_output_layout() {
+        let mut blob = fssm(&[(HwStage::Gs, &VS_CODE)]);
+        let e = stage_data_at(&blob, HwStage::Gs);
+        for (at, v) in [
+            (GS_PRIMITIVE_DWORDS, 60u32),
+            (GS_MAX_VERTICES, 3),
+            (GS_VERTEX_DWORDS, 20),
+        ] {
+            blob[e + at..e + at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let p = &programs(&blob).unwrap()[0];
+        assert_eq!(
+            p.io,
+            StageIo::Gs(GsIo {
+                max_vertices: 3,
+                vertex_dwords: 20,
+                primitive_dwords: 60,
+            })
+        );
+        assert!(gs_io(&[0; 0x100]).is_err());
+    }
+
+    /// The merged stage's prologue as the console compiler writes it: the
+    /// GS lane count from s3 sets EXEC, and the driver's table at user data
+    /// 0-1 gives the output ring's offset. Patched: EXEC is every lane, the
+    /// load reads 0; nothing else changes.
+    #[test]
+    fn geometry_prologue_is_patched_for_one_primitive_per_invocation() {
+        let words: [u32; 13] = [
+            0x9400_FF03,
+            0x0008_0008, // s_bfe_i32 s0, s3, 0x80008
+            0x92FE_8000, // s_bfm_b64 exec, s0, 0
+            0xBF06_C000, // s_cmp_eq_u32 s0, 64
+            0x85FE_7EC1, // s_cselect_b64 exec, -1, exec
+            0x8701_FF09,
+            0x0000_00FF, // s_and_b32 s1, s9, 0xff
+            0xBE80_0308, // s_mov_b32 s0, s8
+            0xF400_0000,
+            0xFA00_00B8, // s_load_dword s0, s[0:1], 0xb8
+            0xF408_0208,
+            0xFA00_0920, // s_load_dwordx4 s[8:11], s[16:17], 0x920
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let patches = gs_patches(&code, true);
+        assert_eq!(
+            patches,
+            [
+                (8, vec![0xBEFE_04C1]),         // s_mov_b64 exec, -1
+                (16, vec![S_NOP]),              // the select goes
+                (32, vec![0xBE80_0380, S_NOP]), // s_mov_b32 s0, 0
+            ]
+        );
+        // As a program: the patched code decodes, the load through a root
+        // parameter stays.
+        let native = NativeProgram {
+            stage: HwStage::Gs,
+            wave64: true,
+            vgprs: 4,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::None,
+            code: code.clone(),
+        };
+        let patched = native.patched_code();
+        let names: Vec<_> = crate::gfx10::decode(&patched)
+            .unwrap()
+            .iter()
+            .map(|i| i.name().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "s_bfe_i32",
+                "s_mov_b64",
+                "s_cmp_eq_u32",
+                "s_nop",
+                "s_and_b32",
+                "s_mov_b32",
+                "s_mov_b32",
+                "s_nop",
+                "s_load_dwordx4",
+                "s_endpgm"
+            ]
+        );
+        // Other stages are not patched so.
+        let vs = NativeProgram {
+            stage: HwStage::Vs,
+            ..native
+        };
+        assert_eq!(vs.patched_code(), code);
     }
 }
 

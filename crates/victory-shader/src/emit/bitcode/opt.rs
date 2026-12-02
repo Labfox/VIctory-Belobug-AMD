@@ -49,7 +49,7 @@ pub const FACTS: u32 = 8;
 pub const LOADS: u32 = 16;
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
-/// half has a lane where every lane is in EXEC (`lower.rs`,
+/// half has a lane where every lane is in EXEC (`valu.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
 /// Not a pass over the module either: the lowering reads the dwords of one
@@ -234,6 +234,9 @@ impl Module {
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
+                // (What is finite is looked at again once a round has joined
+                // the values it made the same.)
+                self.nonfinite_cache = None;
                 let mut changed = self.merge(passes);
                 if passes & FOLD != 0 {
                     changed |= self.prune();
@@ -435,12 +438,51 @@ impl Module {
     /// For a float that is a number and not an infinity whatever the program
     /// reads: a power of two its magnitude does not pass.
     pub(crate) fn bounded(&self, v: V, depth: u32) -> Option<f32> {
+        self.bounded_in(v, depth, false)
+    }
+
+    /// [`Module::bounded`]; `joins`: through joins (a register's join is of
+    /// integers, read as a float by a cast).
+    fn bounded_in(&self, v: V, depth: u32, joins: bool) -> Option<f32> {
         if let Some(k) = self.float_k(v) {
             return k.is_finite().then(|| k.abs().max(1e-30).log2().ceil());
         }
         let V::Inst(i) = v else { return None };
         let depth = depth.checked_sub(1)?;
-        let of = |v: V| self.bounded(v, depth);
+        let of = |v: V| self.bounded_in(v, depth, joins);
+        if joins && !matches!(self.types[self.type_of(v).0 as usize], TypeDef::Float) {
+            // An integer register: only as the bits of a float it holds.
+            return match &self.insts[i as usize].op {
+                Op::Phi(incoming) if !incoming.is_empty() => {
+                    let mut most = f32::MIN;
+                    for &(x, _) in incoming {
+                        most = most.max(of(x)?);
+                    }
+                    Some(most)
+                }
+                Op::Cast(Cast::Bitcast, x) if matches!(self.types[self.type_of(*x).0 as usize], TypeDef::Float) => of(*x),
+                Op::Select(_, a, b) => Some(of(*a)?.max(of(*b)?)),
+                _ => None,
+            };
+        }
+        if joins {
+            match &self.insts[i as usize].op {
+                Op::Phi(incoming) if !incoming.is_empty() => {
+                    let mut most = f32::MIN;
+                    for &(x, _) in incoming {
+                        most = most.max(of(x)?);
+                    }
+                    return Some(most);
+                }
+                Op::Cast(Cast::Bitcast, x) => {
+                    // A float kept in an integer register, or such a register read.
+                    if let Some(b) = of(*x) {
+                        return Some(b);
+                    }
+                }
+                _ => {}
+            }
+        }
         // (A power that overflows, or might with rounding, is no bound.)
         let held = |b: f32| (b < 126.0).then_some(b);
         match &self.insts[i as usize].op {
@@ -454,6 +496,10 @@ impl Module {
             },
             Op::Bin(Bin::Mul, a, b) => held(of(*a)? + of(*b)?),
             Op::Bin(Bin::Add | Bin::Sub, a, b) => held(of(*a)?.max(of(*b)?) + 1.0),
+            Op::Bin(Bin::SDiv | Bin::UDiv, a, b) => {
+                let k = self.float_k(*b).filter(|k| k.is_finite() && *k != 0.0)?;
+                held(of(*a)? - k.abs().log2().floor() + 1.0)
+            }
             Op::Select(_, a, b) => Some(of(*a)?.max(of(*b)?)),
             Op::Call(_, args) => {
                 let (_, code) = self.int_k(*args.first()?)?;
@@ -462,6 +508,11 @@ impl Module {
                     (7, [_]) => Some(0.0),
                     (6, [x]) => of(*x),
                     (22 | 12 | 13, [x]) => of(*x).map(|_| 0.0),
+                    (21, [x]) => of(*x).and_then(|e| (e <= 6.0).then(|| 2.0f32.powf(e).ceil().max(0.0))),
+                    (24, [x]) => {
+                        let e = of(*x)?;
+                        self.exact_nonneg(*x, depth, joins).then(|| (e * 0.5).ceil())
+                    }
                     (26..=29, [x]) => held(of(*x)? + 1.0),
                     // Of two numbers; or one of them the other way round: the
                     // minimum (36) of a constant and a maximum of another.
@@ -471,7 +522,7 @@ impl Module {
                             let other = if code == 35 { 36 } else { 35 };
                             let (inner, k) = if self.float_k(*b).is_some() { (*a, *b) } else { (*b, *a) };
                             let k = self.float_k(k).and_then(|_| of(k))?;
-                            let V::Inst(j) = inner else { return None };
+                            let V::Inst(j) = self.strip(inner) else { return None };
                             let Op::Call(_, inner) = &self.insts[j as usize].op else { return None };
                             let (_, code) = self.int_k(*inner.first()?)?;
                             let low = inner[1..].iter().find(|x| self.float_k(**x).is_some())?;
@@ -480,6 +531,409 @@ impl Module {
                         }
                     },
                     (46, [a, b, c]) => held((of(*a)? + of(*b)?).max(of(*c)?) + 1.0),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `v` (already known finite by [`Module::bounded_in`]) is
+    /// guaranteed `>= 0.0` (exact, no approximations).
+    fn exact_nonneg(&self, v: V, depth: u32, joins: bool) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return k.is_finite() && k >= 0.0;
+        }
+        let Some(depth) = depth.checked_sub(1) else { return false };
+        let V::Inst(i) = self.strip(v) else { return false };
+        let inst = &self.insts[i as usize];
+        let float = matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
+        match &inst.op {
+            Op::Cast(Cast::UiToFp, _) => true,
+            Op::Bin(Bin::Add, a, b) if float => {
+                self.exact_nonneg(*a, depth, joins) && self.exact_nonneg(*b, depth, joins)
+            }
+            Op::Bin(Bin::Mul, a, b) if float => {
+                (self.strip(*a) == self.strip(*b) && self.bounded_in(*a, depth, joins).is_some())
+                    || (self.exact_nonneg(*a, depth, joins) && self.exact_nonneg(*b, depth, joins))
+            }
+            Op::Select(_, a, b) if float => {
+                self.exact_nonneg(*a, depth, joins) && self.exact_nonneg(*b, depth, joins)
+            }
+            Op::Call(_, args) => {
+                let Some((_, code)) = args.first().and_then(|a| self.int_k(*a)) else { return false };
+                match (code, &args[1..]) {
+                    (7, [_]) => true,
+                    (6 | 22, [x]) => self.bounded_in(*x, depth, joins).is_some(),
+                    (21, [x]) => self.bounded_in(*x, depth, joins).is_some_and(|e| e <= 6.0),
+                    (24, [x]) => self.bounded_in(*x, depth, joins).is_some() && self.exact_nonneg(*x, depth, joins),
+                    (35, [a, b]) => {
+                        (self.exact_nonneg(*a, depth, joins) && self.bounded_in(*b, depth, joins).is_some())
+                            || (self.exact_nonneg(*b, depth, joins) && self.bounded_in(*a, depth, joins).is_some())
+                    }
+                    (36, [a, b]) => self.exact_nonneg(*a, depth, joins) && self.exact_nonneg(*b, depth, joins),
+                    (46, [a, b, c]) => {
+                        self.exact_nonneg(*c, depth, joins)
+                            && ((self.strip(*a) == self.strip(*b) && self.bounded_in(*a, depth, joins).is_some())
+                                || (self.exact_nonneg(*a, depth, joins) && self.exact_nonneg(*b, depth, joins)))
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// A legacy product's select ([`Module::legacy`]),
+    /// `select(a == 0 || b == 0, 0, a * b)`, now that every join is known:
+    /// the product where both factors are finite, a test of `a` alone where
+    /// `a` is (if `a` is 0 the product is 0 whatever `b` is; if not, `a * b`
+    /// is the legacy product, an infinity or no number of `b` included), and
+    /// likewise of `b`. Finite is [`Module::bounded_late`], and with
+    /// [`Module::finite_reads`] also [`Module::finite_data`].
+    fn legacy_product(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+        let Op::Select(cond, zero, m) = self.insts[i as usize].op else { return None };
+        if self.float_k(zero) != Some(0.0) {
+            return None;
+        }
+        let V::Inst(mi) = m else { return None };
+        let Op::Bin(Bin::Mul, a, b) = self.insts[mi as usize].op else { return None };
+        let test_of = |s: &Self, c: V, x: V| match c {
+            V::Inst(ci) => matches!(s.insts[ci as usize].op,
+                Op::Cmp(p, y, k) if p == pred::OEQ && y == x && s.float_k(k) == Some(0.0)),
+            _ => false,
+        };
+        // (Only the form the lowering makes, or one test left of it.)
+        let (ta, tb) = match cond {
+            V::Inst(ci) => match self.insts[ci as usize].op {
+                Op::Bin(Bin::Or, x, y) if test_of(self, x, a) && test_of(self, y, b) => (Some(x), Some(y)),
+                _ if test_of(self, cond, a) => (Some(cond), None),
+                _ if test_of(self, cond, b) => (None, Some(cond)),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        if self.finite_reads && self.nonfinite_cache.is_none() {
+            self.nonfinite_cache = Some(self.nonfinite());
+        }
+        let nf = self.nonfinite_cache.as_deref().unwrap_or(&[]);
+        let finite = |x: V| self.bounded_late(x) || self.finite_reads && self.finite_data(x, nf);
+        let (fa, fb) = (finite(a), finite(b));
+        if fa && fb {
+            #[cfg(test)]
+            LEGACY_DROPPED.set(LEGACY_DROPPED.get() + 1);
+            return Some(m);
+        }
+        let keep = match (fa, fb, ta, tb) {
+            (true, _, Some(t), Some(_)) => t,
+            (_, true, Some(_), Some(t)) => t,
+            _ => return None,
+        };
+        self.insts[i as usize].op = Op::Select(keep, zero, m);
+        *changed = true;
+        None
+    }
+
+    /// [`Module::bounded`], through joins whose values are all bounded (none
+    /// of a loop: a join met again on the way is no bound).
+    pub(crate) fn bounded_late(&self, v: V) -> bool {
+        self.bounded_in(v, 12, true).is_some()
+    }
+
+    /// Whether the 32-bit value `v` (a float, or an integer whose bits are
+    /// read as one) is a number and not an infinity when everything the
+    /// program reads is: what memory, constants and inputs hold, and what
+    /// other lanes send, is taken to be finite, and so are sums and products
+    /// of finite values (no overflow). Only what the program makes itself can
+    /// be an infinity or no number: a quotient, a reciprocal square root, a
+    /// logarithm or a square root of what may be 0 or below, a power, the
+    /// registers it keeps in arrays. A saturation and a clamp between two
+    /// constants are numbers whatever they are given; a component times the
+    /// reciprocal length of its vector is taken to be one (no underflow: the
+    /// length is 0 only where the component is, and the legacy product is 0).
+    /// 16-bit arithmetic is as finite as what it is given (no overflow).
+    /// (`VICTORY_LEGACY_MUL=data`, an approximation; [`Module::bounded`] is
+    /// the exact test.) `nonfinite`: [`Module::nonfinite`].
+    pub(crate) fn finite_data(&self, v: V, nonfinite: &[bool]) -> bool {
+        match v {
+            V::Inst(i) => !nonfinite.get(i as usize).copied().unwrap_or(true),
+            V::Const(_) => self.const_finite(v),
+            _ => false,
+        }
+    }
+
+    /// A constant's value, or its bits read as a float, is finite.
+    fn const_finite(&self, v: V) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return k.is_finite();
+        }
+        self.int_k(v).is_some_and(|(bits, x)| bits != 32 || f32::from_bits(x as u32).is_finite())
+    }
+
+    /// Per instruction: whether its value may be an infinity or no number in
+    /// [`Module::finite_data`]'s sense. Taken to be finite at first, then
+    /// marked where an operand or the operation itself may not be, until
+    /// nothing changes (so a loop's join stays finite only if each step is).
+    /// Joins must be complete.
+    pub(crate) fn nonfinite(&self) -> Vec<bool> {
+        let mut nf = vec![false; self.insts.len()];
+        loop {
+            let mut changed = false;
+            for i in 0..self.insts.len() {
+                if !nf[i] && self.may_be_nonfinite(i, &nf) {
+                    nf[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return nf;
+            }
+        }
+    }
+
+    fn may_be_nonfinite(&self, i: usize, nf: &[bool]) -> bool {
+        let inst = &self.insts[i];
+        let float = matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
+        let bad = |x: V| !self.finite_data(x, nf);
+        match &inst.op {
+            Op::Cast(Cast::Bitcast, x) => bad(*x),
+            // Integers made from floats or other integers, and floats from
+            // integers.
+            Op::Cast(_, _) => false,
+            Op::Bin(Bin::SDiv | Bin::UDiv, a, b) if float => {
+                // (A quotient by a constant that is not zero, or by a value
+                // kept above 0, of a number.)
+                let by = self.float_k(*b).is_some_and(|k| k != 0.0 && k.is_finite())
+                    || self.floor(*b, nf).is_some_and(|f| f > 0.0);
+                !by || bad(*a)
+            }
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) if float => bad(*a) || bad(*b),
+            Op::Bin(_, _, _) if float => true,
+            // A sign or magnitude taken with a mask keeps an infinity.
+            Op::Bin(Bin::And | Bin::Or | Bin::Xor, a, b) => match (self.int_k(*a), self.int_k(*b)) {
+                (_, Some(_)) => bad(*a),
+                (Some(_), _) => bad(*b),
+                _ => bad(*a) || bad(*b),
+            },
+            // Other integer arithmetic: the bits of a number it computes.
+            Op::Bin(_, _, _) => false,
+            // A legacy product of a component and the reciprocal length of
+            // its vector (a normalisation): the length is 0 only where every
+            // component is (no underflow), and then the product is 0.
+            Op::Select(_, _, m) if self.legacy.contains(&(i as u32)) && self.normalised(*m, nf) => false,
+            Op::Select(_, a, b) => bad(*a) || bad(*b),
+            Op::Phi(incoming) => incoming.is_empty() || incoming.iter().any(|&(x, _)| bad(x)),
+            Op::Extract(x, _) => {
+                let read = match *x {
+                    V::Inst(j) => matches!(&self.insts[j as usize].op, Op::Call(_, args)
+                        if args.first().and_then(|a| self.int_k(*a)).is_some_and(|(_, code)| reads_data(code))),
+                    _ => false,
+                };
+                float && !read
+            }
+            Op::Call(_, args) => {
+                let Some((_, code)) = args.first().and_then(|a| self.int_k(*a)) else { return true };
+                match (code, &args[1..]) {
+                    // Inputs and values of other lanes.
+                    (4 | 137 | 89 | 90 | 91, _) => false,
+                    (117 | 118 | 122 | 123, [x, ..]) => bad(*x),
+                    // A saturation is a number whatever it is given (no number
+                    // gives 0), and so is a clamp between two constants.
+                    (7, [_]) => false,
+                    (35 | 36, [_, _]) if self.bounded(V::Inst(i as u32), 2).is_some() => false,
+                    // Absolute value, fraction, roundings, cosine and sine.
+                    (6 | 22 | 26..=29 | 12 | 13, [x]) => bad(*x),
+                    (35 | 36, [a, b]) => bad(*a) || bad(*b),
+                    (46, [a, b, c]) => bad(*a) || bad(*b) || bad(*c),
+                    // A square root of a value not below 0; a reciprocal
+                    // square root and a logarithm of one kept above 0
+                    // (`rsqrt(max(x, 1e-6))`, the normalisations); `exp2` of a
+                    // bounded exponent (`|x| <= 64`, never overflows `f32`).
+                    (21, [x]) => !self.bounded_in(*x, 6, true).is_some_and(|e| e <= 6.0),
+                    (24, [x]) => !self.floor(*x, nf).is_some_and(|f| f >= 0.0),
+                    (23 | 25, [x]) => !self.floor(*x, nf).is_some_and(|f| f > 0.0),
+                    // A 16-bit float made and widened again (the 16-bit
+                    // arithmetic): as finite as what it was made of, the bits
+                    // of halves read from memory being data.
+                    (130 | 131, [x]) => bad(*x),
+                    // Integer results (thread ids, bit counts ...) are data;
+                    // other floats (powers ...) are not.
+                    _ => float,
+                }
+            }
+            // Registers kept in arrays, atomics' old values.
+            _ => true,
+        }
+    }
+
+    /// `m` is `c × rsqrt(s)` with `c` finite and `s` a sum of squares of
+    /// finite values, `c²` among them.
+    fn normalised(&self, m: V, nf: &[bool]) -> bool {
+        let V::Inst(mi) = m else { return false };
+        let Op::Bin(Bin::Mul, p, q) = self.insts[mi as usize].op else { return false };
+        let rsqrt_of = |x: V| match x {
+            V::Inst(j) => match &self.insts[j as usize].op {
+                Op::Call(_, args) if args.len() == 2 && self.int_k(args[0]).is_some_and(|k| k.1 == 25) => Some(args[1]),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (c, s) = match (rsqrt_of(p), rsqrt_of(q)) {
+            (_, Some(s)) => (p, s),
+            (Some(s), _) => (q, s),
+            _ => return false,
+        };
+        if !self.finite_data(c, nf) {
+            return false;
+        }
+        let mut squares = Vec::new();
+        self.sum_of_squares(s, nf, &mut squares, 8) && squares.contains(&self.strip(c))
+    }
+
+    /// A float through casts there and back.
+    fn strip(&self, mut v: V) -> V {
+        while let V::Inst(i) = v {
+            match self.insts[i as usize].op {
+                Op::Cast(Cast::Bitcast, x) => v = x,
+                _ => break,
+            }
+        }
+        v
+    }
+
+    /// Whether `s` is a sum of squares of finite values (and finite constants
+    /// not below 0); the values squared go to `out`.
+    fn sum_of_squares(&self, s: V, nf: &[bool], out: &mut Vec<V>, depth: u32) -> bool {
+        if let Some(k) = self.float_k(s) {
+            return k.is_finite() && k >= 0.0;
+        }
+        let Some(depth) = depth.checked_sub(1) else { return false };
+        let V::Inst(i) = self.strip(s) else { return false };
+        let square = |u: V, out: &mut Vec<V>| {
+            out.push(self.strip(u));
+            self.finite_data(u, nf)
+        };
+        match &self.insts[i as usize].op {
+            Op::Bin(Bin::Mul, a, b) if self.strip(*a) == self.strip(*b) => square(*a, out),
+            Op::Bin(Bin::Add, a, b) => {
+                self.sum_of_squares(*a, nf, out, depth) && self.sum_of_squares(*b, nf, out, depth)
+            }
+            Op::Call(_, args)
+                if args.len() == 4 && self.int_k(args[0]).is_some_and(|k| k.1 == 46) && self.strip(args[1]) == self.strip(args[2]) =>
+            {
+                square(args[1], out) && self.sum_of_squares(args[3], nf, out, depth)
+            }
+            _ => false,
+        }
+    }
+
+    /// For a finite float ([`Module::finite_data`]'s sense): a value it is
+    /// never below. Tracks lower bounds through sums, non-negative products,
+    /// squares, `fma`, `fmax`/`fmin` (including `clamp`), `saturate`, `abs`,
+    /// `frc`, `sqrt`/`rsqrt`/`exp2`, `select`, unsigned casts, and quotients.
+    fn floor(&self, v: V, nf: &[bool]) -> Option<f32> {
+        self.floor_in(v, nf, 8)
+    }
+
+    fn floor_in(&self, v: V, nf: &[bool], depth: u32) -> Option<f32> {
+        if let Some(k) = self.float_k(v) {
+            return k.is_finite().then_some(k);
+        }
+        let V::Inst(i) = v else { return None };
+        let depth = depth.checked_sub(1)?;
+        let inst = &self.insts[i as usize];
+        let float = matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
+        let finite = |x: V| self.finite_data(x, nf);
+        let of = |x: V| self.floor_in(x, nf, depth);
+        match &inst.op {
+            Op::Cast(Cast::Bitcast, x) => of(*x),
+            Op::Cast(Cast::UiToFp, _) => Some(0.0),
+            Op::Bin(Bin::Add, a, b) if float => {
+                let s = of(*a)? + of(*b)?;
+                s.is_finite().then_some(s)
+            }
+            Op::Bin(Bin::Sub, a, b) if float => {
+                let k = self.float_k(*b).filter(|k| k.is_finite())?;
+                let d = of(*a)? - k;
+                d.is_finite().then_some(d)
+            }
+            Op::Bin(Bin::Mul, a, b) if float => {
+                if self.strip(*a) == self.strip(*b) {
+                    if !finite(*a) {
+                        return None;
+                    }
+                    if let Some(fa) = of(*a)
+                        && fa > 0.0
+                    {
+                        let sq = fa * fa;
+                        if sq.is_finite() {
+                            return Some(sq);
+                        }
+                    }
+                    return Some(0.0);
+                }
+                let (fa, fb) = (of(*a)?, of(*b)?);
+                if fa >= 0.0 && fb >= 0.0 {
+                    let p = fa * fb;
+                    p.is_finite().then_some(p)
+                } else {
+                    None
+                }
+            }
+            Op::Bin(Bin::SDiv | Bin::UDiv, a, b) if float => {
+                let fa = of(*a)?;
+                if fa < 0.0 {
+                    return None;
+                }
+                if let Some(k) = self.float_k(*b)
+                    && k.is_finite()
+                    && k > 0.0
+                {
+                    let q = fa / k;
+                    return q.is_finite().then_some(q);
+                }
+                of(*b).is_some_and(|fb| fb > 0.0).then_some(0.0)
+            }
+            Op::Select(_, a, b) if float => Some(of(*a)?.min(of(*b)?)),
+            Op::Call(_, args) => {
+                let (_, code) = self.int_k(*args.first()?)?;
+                match (code, &args[1..]) {
+                    (35, [a, b]) => match (of(*a), of(*b)) {
+                        (Some(fa), Some(fb)) => Some(fa.max(fb)),
+                        (Some(fa), None) if finite(*b) => Some(fa),
+                        (None, Some(fb)) if finite(*a) => Some(fb),
+                        _ => None,
+                    },
+                    (36, [a, b]) => Some(of(*a)?.min(of(*b)?)),
+                    (7, [_]) => Some(0.0),
+                    (6 | 22, [x]) => finite(*x).then_some(0.0),
+                    (21 | 25, [_]) => finite(v).then_some(0.0),
+                    (24, [x]) => finite(v).then(|| of(*x).filter(|&f| f >= 0.0).map_or(0.0, f32::sqrt)),
+                    (26..=29, [x]) => of(*x).and_then(|f| (f >= 0.0).then_some(0.0)),
+                    (46, [a, b, c]) => {
+                        let fc = of(*c)?;
+                        if self.strip(*a) == self.strip(*b) {
+                            if !finite(*a) {
+                                return None;
+                            }
+                            if let Some(fa) = of(*a)
+                                && fa > 0.0
+                            {
+                                let lo = fa * fa + fc;
+                                if lo.is_finite() {
+                                    return Some(lo);
+                                }
+                            }
+                            return Some(fc);
+                        }
+                        let (fa, fb) = (of(*a)?, of(*b)?);
+                        if fa >= 0.0 && fb >= 0.0 {
+                            let lo = fa * fb + fc;
+                            lo.is_finite().then_some(lo)
+                        } else {
+                            None
+                        }
+                    }
                     _ => None,
                 }
             }
@@ -498,6 +952,9 @@ impl Module {
     /// (`changed` says so).
     fn simplify(&mut self, i: u32, changed: &mut bool) -> Option<V> {
         let ty = self.insts[i as usize].ty;
+        if self.legacy.contains(&i) {
+            return self.legacy_product(i, changed);
+        }
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
                 // Floats: `x + 0.0`, `x * 1.0` and the like are not `x` for
@@ -713,7 +1170,11 @@ impl Module {
                     _ => *p,
                 };
                 match base {
-                    V::Global(g) if self.globals[g as usize].init.is_some() => Effect::Pure,
+                    V::Global(g)
+                        if self.globals[g as usize].init.is_some() && !self.globals[g as usize].writable =>
+                    {
+                        Effect::Pure
+                    }
                     _ => Effect::Reads,
                 }
             }
@@ -2254,4 +2715,111 @@ mod tests {
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
     }
+
+    #[test]
+    fn floor_and_bounded_prove_positive_divisors_and_keep_unsafe_ones_guarded() {
+        let mut k = kit();
+        let b = k.b;
+        let i32t = k.m.int(32);
+        let f32t = k.m.float();
+        let in_ty = k.m.func_ty(f32t, vec![i32t, i32t]);
+        let input = k.m.function("dx.op.loadInput.f32", in_ty, Some(Attr::ReadNone), false);
+        let u_ty = k.m.func_ty(f32t, vec![i32t, f32t]);
+        let unary = k.m.function("dx.op.unary.f32", u_ty, Some(Attr::ReadNone), false);
+        let b_ty = k.m.func_ty(f32t, vec![i32t, f32t, f32t]);
+        let binary = k.m.function("dx.op.binary.f32", b_ty, Some(Attr::ReadNone), false);
+        let t_ty = k.m.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+        let tertiary = k.m.function("dx.op.tertiary.f32", t_ty, Some(Attr::ReadNone), false);
+
+        let load_op = k.m.i32(4);
+        let zero = k.m.i32(0);
+        let one_i = k.m.i32(1);
+        let x = k.m.call(b, input, vec![load_op, zero]);
+        let y = k.m.call(b, input, vec![load_op, one_i]);
+
+        let op_abs = k.m.i32(6);
+        let op_sat = k.m.i32(7);
+        let op_exp2 = k.m.i32(21);
+        let op_sqrt = k.m.i32(24);
+        let op_rsqrt = k.m.i32(25);
+        let op_fmax = k.m.i32(35);
+        let op_fmin = k.m.i32(36);
+        let op_fma = k.m.i32(46);
+
+        let one = k.m.f32(1.0f32.to_bits());
+        let two = k.m.f32(2.0f32.to_bits());
+        let eps = k.m.f32(1e-6f32.to_bits());
+
+        // 1. rsqrt(fma(x, x, 1e-6)) — previously failed because floor returned 0.0.
+        let fma_sq = k.m.call(b, tertiary, vec![op_fma, x, x, eps]);
+        let rsqrt_fma = k.m.call(b, unary, vec![op_rsqrt, fma_sq]);
+
+        // 2. 1.0 / clamp(x, 1e-6, 1.0) = 1.0 / fmin(fmax(x, 1e-6), 1.0).
+        let clamped_lo = k.m.call(b, binary, vec![op_fmax, x, eps]);
+        let clamped = k.m.call(b, binary, vec![op_fmin, clamped_lo, one]);
+        let div_clamped = k.m.bin(b, Bin::SDiv, one, clamped);
+
+        // 3. rsqrt(x*x + y*y + 1e-6).
+        let x2 = k.m.bin(b, Bin::Mul, x, x);
+        let y2 = k.m.bin(b, Bin::Mul, y, y);
+        let x2_y2 = k.m.bin(b, Bin::Add, x2, y2);
+        let x2_y2_eps = k.m.bin(b, Bin::Add, x2_y2, eps);
+        let rsqrt_sum = k.m.call(b, unary, vec![op_rsqrt, x2_y2_eps]);
+
+        // 4. 1.0 / (abs(x) + 1e-6) and 1.0 / (exp2(saturate(x)) + 1e-6).
+        let abs_x = k.m.call(b, unary, vec![op_abs, x]);
+        let abs_eps = k.m.bin(b, Bin::Add, abs_x, eps);
+        let div_abs = k.m.bin(b, Bin::SDiv, one, abs_eps);
+
+        let sat_x = k.m.call(b, unary, vec![op_sat, x]);
+        let exp_sat = k.m.call(b, unary, vec![op_exp2, sat_x]);
+        let exp_eps = k.m.bin(b, Bin::Add, exp_sat, eps);
+        let div_exp = k.m.bin(b, Bin::SDiv, one, exp_eps);
+
+        // 5. Exact bounded_late: exp2(saturate(x)), sqrt(saturate(x)), saturate(x) / 2.0.
+        let sqrt_sat = k.m.call(b, unary, vec![op_sqrt, sat_x]);
+        let sat_half = k.m.bin(b, Bin::SDiv, sat_x, two);
+
+        // 6. Unsafe cases that MUST remain non-finite.
+        let div_x = k.m.bin(b, Bin::SDiv, one, x);
+        let rsqrt_x2 = k.m.call(b, unary, vec![op_rsqrt, x2]);
+        let exp_x = k.m.call(b, unary, vec![op_exp2, x]);
+        let sqrt_x = k.m.call(b, unary, vec![op_sqrt, x]);
+        let x_minus_1 = k.m.bin(b, Bin::Sub, x, one);
+        let div_sub = k.m.bin(b, Bin::SDiv, one, x_minus_1);
+
+        k.m.terminate(b, Term::Ret);
+        let nf = k.m.nonfinite();
+
+        assert!(k.m.finite_data(rsqrt_fma, &nf), "rsqrt(fma(x, x, 1e-6)) should be finite");
+        assert!(k.m.finite_data(div_clamped, &nf), "1 / clamp(x, 1e-6, 1) should be finite");
+        assert!(k.m.finite_data(rsqrt_sum, &nf), "rsqrt(x*x + y*y + 1e-6) should be finite");
+        assert!(k.m.finite_data(div_abs, &nf), "1 / (abs(x) + 1e-6) should be finite");
+        assert!(k.m.finite_data(exp_sat, &nf), "exp2(saturate(x)) should be finite");
+        assert!(k.m.finite_data(div_exp, &nf), "1 / (exp2(saturate(x)) + 1e-6) should be finite");
+
+        assert!(k.m.bounded_late(exp_sat), "exp2(saturate(x)) should be bounded");
+        assert!(k.m.bounded_late(sqrt_sat), "sqrt(saturate(x)) should be bounded");
+        assert!(k.m.bounded_late(sat_half), "saturate(x) / 2.0 should be bounded");
+
+        assert!(!k.m.finite_data(div_x, &nf), "1 / x may divide by zero");
+        assert!(!k.m.finite_data(rsqrt_x2, &nf), "rsqrt(x*x) may divide by zero");
+        assert!(!k.m.finite_data(exp_x, &nf), "exp2(x) may overflow");
+        assert!(!k.m.finite_data(sqrt_x, &nf), "sqrt(x) may take negative input");
+        assert!(!k.m.finite_data(div_sub, &nf), "1 / (x - 1) may divide by zero");
+        assert!(!k.m.bounded_late(exp_x), "exp2(x) is unbounded");
+        assert!(!k.m.bounded_late(sqrt_x), "sqrt(x) is unbounded");
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Legacy products whose tests the clean-up dropped, on this thread (tests).
+    pub(crate) static LEGACY_DROPPED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `dx.op` `code` reads memory or constants (its result's fields are
+/// data, [`Module::finite_data`]).
+fn reads_data(code: u64) -> bool {
+    matches!(code, 59 | 60..=66 | 68 | 73 | 74 | 116 | 139)
 }

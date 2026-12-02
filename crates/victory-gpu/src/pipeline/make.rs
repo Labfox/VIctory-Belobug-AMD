@@ -357,17 +357,10 @@ pub(crate) fn hashes(p: &Pending) -> String {
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
-/// Waiting allowed per title frame, over all threads.
+/// Waiting allowed per title frame, over all threads
+/// (`VICTORY_PIPELINE_WAIT_MS`, 500; the overlay's menu changes it).
 fn wait_budget() -> Duration {
-    static BUDGET: OnceLock<Duration> = OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS")
-            .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(500);
-        tracing::info!(millis, "host pipeline wait budget per frame");
-        Duration::from_millis(millis)
-    })
+    Duration::from_millis(crate::live::PIPELINE_WAIT_MS.get().max(0.0) as u64)
 }
 
 /// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
@@ -731,6 +724,7 @@ fn drained() {
             started_early = EARLY.load(Ordering::Relaxed),
             "host pipelines all made"
         );
+        tracing::info!("{}", super::library::paths_line());
     }
     super::library::save(false);
 }

@@ -41,8 +41,45 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 /// Read by a program that takes the address out of a descriptor it picks
 /// at a computed index and walks the memory behind it.
 pub const VIEW_ADDRESSES: u32 = SLOT_STRIDES_COUNT * 4;
+/// Where the [`SLOT_STRIDES`] buffer's third table begins (bytes): one
+/// dword per view heap slot, the bytes the buffer view there spans (its
+/// elements times their size, rounded up to whole dwords; a constant
+/// buffer view's size), 0 for anything else. What `getDimensions` of the
+/// raw view the host makes of it says, read instead of asking the view
+/// ([`size_from_table`]).
+pub const VIEW_SIZES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
 /// Bytes of the whole [`SLOT_STRIDES`] buffer.
-pub const SLOT_STRIDES_BYTES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
+pub const SLOT_STRIDES_BYTES: u32 = VIEW_SIZES + SLOT_STRIDES_COUNT * 4;
+
+/// Whether the byte count of a raw buffer view a program picks from the
+/// view heap, read as its descriptor's record count, comes from the host's
+/// table by heap slot ([`VIEW_SIZES`]) instead of `getDimensions`
+/// (`VICTORY_SIZE_FROM_TABLE=0`: from `getDimensions`, as before). AMD's
+/// D3D12 compiler (amdxc64 32.0.32029, RX 9070 XT) crashes making the
+/// pipeline of a compute program that asks a heap-picked `ByteAddressBuffer`
+/// its size and then reads it at an offset computed from that size (the
+/// title's `bvh_skinning` and skinned-particle programs: `size / 80 - 1`
+/// elements in); a handle of its own for the query (`waveReadLaneFirst`)
+/// does not stop it, leaving the query out does. Part of the translation:
+/// the shader cache keys on it (its name is a `VICTORY_*` switch).
+pub fn size_from_table() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SIZE_FROM_TABLE").is_none_or(|v| v != "0"))
+}
+
+/// Whether a pixel program whose stage data asks for the depth and stencil
+/// tests before it runs is declared so on the host too
+/// (`VICTORY_EARLY_DEPTH=0`: not, as before). Without it a host tests after
+/// any program that writes an unordered view, and what the test would have
+/// refused has written by then: the title's `PS_AlphaPrepass` put a window's
+/// depth and motion over the character in front of it, and the temporal
+/// passes smeared the character in the window's shape (capture-3 of
+/// 2026-11-28). Part of the translation: the shader cache keys on it (its
+/// name is a `VICTORY_*` switch).
+pub fn early_depth() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_none_or(|v| v != "0"))
+}
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
@@ -103,11 +140,20 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// `RootType::Other` code of a user-data dword of a mesh program that runs
+/// each console group as several host groups (its outputs pass the host's
+/// 32 KiB at the console's 128 vertices): the host dispatches the
+/// metadata's `dword` (4) times the title's group count and sets the
+/// dword to 0. The program reads the console group as the host group's
+/// id divided by that.
+pub const USER_MESH_SPLIT: u32 = 0x107;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;
     pub const DOUBLES: u64 = 1 << 2;
+    /// `ForceEarlyDepthStencil` (HLSL's `[earlydepthstencil]`): no feature bit.
+    pub const EARLY_DEPTH: u64 = 1 << 3;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     /// Unordered views in a vertex, geometry or mesh program.
@@ -250,6 +296,8 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// Legacy products (`v_mul_legacy_f32`...) that test a factor on zero.
+    pub zero_tests: u32,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The thread-group size the host runs, where it is not `threads` (a
@@ -310,6 +358,7 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
+            zero_tests: 0,
             threads: None,
             host_threads: None,
             wave_size: None,

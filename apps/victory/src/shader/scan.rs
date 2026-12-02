@@ -37,7 +37,7 @@ impl FileScan {
                 Err(error) => {
                     // A failed walk may hide an entire subtree of unknown size.
                     self.walk_errors += 1;
-                    self.detail(format_args!("walking {}: {error}", root.display()));
+                    self.problem(format_args!("walking {}: {error}", root.display()));
                     return None;
                 }
             };
@@ -54,7 +54,7 @@ impl FileScan {
             Ok(metadata) => metadata.len(),
             Err(error) => {
                 self.metadata_errors += 1;
-                self.detail(format_args!("reading metadata for {}: {error}", path.display()));
+                self.problem(format_args!("reading metadata for {}: {error}", path.display()));
                 return None;
             }
         };
@@ -70,10 +70,15 @@ impl FileScan {
             }
             Err(error) => {
                 self.read_errors += 1;
-                self.detail(format_args!("reading {}: {error}", path.display()));
+                self.problem(format_args!("reading {}: {error}", path.display()));
                 None
             }
         }
+    }
+
+    /// Of a file or folder that could not be read: always said.
+    fn problem(&self, message: fmt::Arguments<'_>) {
+        eprintln!("{message}");
     }
 
     fn detail(&self, message: fmt::Arguments<'_>) {
@@ -87,20 +92,25 @@ impl FileScan {
 
 impl fmt::Display for FileScan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "file scan: {} files read", self.files_read)?;
+        if self.over_limit > 0 {
+            // (The title's large archives hold no shader that could be found
+            // in their bytes: its 16 over 2 GB were searched, 180 GB.)
+            let limit = match self.limit >> 30 {
+                0 => format!("{} bytes", self.limit),
+                gb => format!("{gb} GB"),
+            };
+            write!(f, "; {} large archives skipped, over {limit} each (normal)", self.over_limit)?;
+        }
         let errors = self.walk_errors + self.metadata_errors + self.read_errors;
-        let status = match (errors > 0, self.over_limit > 0) {
-            (false, false) => "complete",
-            (false, true) => "size-limited",
-            (true, false) => "incomplete (I/O errors)",
-            (true, true) => "incomplete (I/O errors and size limit)",
-        };
-        write!(
-            f,
-            "file scan {status}: files read {}, skipped {} (walk errors {}, metadata errors {}, \
-             read errors {}, over {} bytes: {})",
-            self.files_read, errors + self.over_limit, self.walk_errors, self.metadata_errors,
-            self.read_errors, self.limit, self.over_limit,
-        )
+        if errors > 0 {
+            write!(
+                f,
+                "; {errors} could not be read, named above (walk errors {}, metadata errors {}, read errors {})",
+                self.walk_errors, self.metadata_errors, self.read_errors,
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -131,9 +141,15 @@ mod tests {
         assert!(files[&empty].is_empty());
         assert_eq!(
             summary(&scan),
-            "file scan complete: files read 2, skipped 0 (walk errors 0, metadata errors 0, \
-             read errors 0, over 4 bytes: 0)"
+            "file scan: 2 files read"
         );
+    }
+
+    #[test]
+    fn the_limit_is_said_in_gigabytes() {
+        let mut scan = FileScan::new(2 << 30, false);
+        (scan.files_read, scan.over_limit) = (9, 16);
+        assert_eq!(summary(&scan), "file scan: 9 files read; 16 large archives skipped, over 2 GB each (normal)");
     }
 
     #[test]
@@ -143,8 +159,7 @@ mod tests {
         assert_eq!(scan.files(root.path()).count(), 0);
         assert_eq!(
             summary(&scan),
-            "file scan complete: files read 0, skipped 0 (walk errors 0, metadata errors 0, \
-             read errors 0, over 4 bytes: 0)"
+            "file scan: 0 files read"
         );
     }
 
@@ -158,8 +173,7 @@ mod tests {
         assert_eq!(scan.files(&file).count(), 1);
         assert_eq!(
             summary(&scan),
-            "file scan incomplete (I/O errors): files read 1, skipped 1 (walk errors 1, \
-             metadata errors 0, read errors 0, over 4 bytes: 0)"
+            "file scan: 1 files read; 1 could not be read, named above (walk errors 1, metadata errors 0, read errors 0)"
         );
     }
 
@@ -173,8 +187,7 @@ mod tests {
         assert!(scan.read_file(&file, Err(denied)).is_none());
         assert_eq!(
             summary(&scan),
-            "file scan incomplete (I/O errors): files read 0, skipped 1 (walk errors 0, \
-             metadata errors 1, read errors 0, over 4 bytes: 0)"
+            "file scan: 0 files read; 1 could not be read, named above (walk errors 0, metadata errors 1, read errors 0)"
         );
     }
 
@@ -189,8 +202,7 @@ mod tests {
         assert!(scan.read_file(&file, Ok(metadata)).is_none());
         assert_eq!(
             summary(&scan),
-            "file scan incomplete (I/O errors): files read 0, skipped 1 (walk errors 0, \
-             metadata errors 0, read errors 1, over 4 bytes: 0)"
+            "file scan: 0 files read; 1 could not be read, named above (walk errors 0, metadata errors 0, read errors 1)"
         );
     }
 
@@ -202,14 +214,12 @@ mod tests {
         assert_eq!(scan.files(root.path()).count(), 0);
         assert_eq!(
             summary(&scan),
-            "file scan size-limited: files read 0, skipped 1 (walk errors 0, metadata errors 0, \
-             read errors 0, over 4 bytes: 1)"
+            "file scan: 0 files read; 1 large archives skipped, over 4 bytes each (normal)"
         );
         assert_eq!(scan.files(&root.path().join("missing")).count(), 0);
         assert_eq!(
             summary(&scan),
-            "file scan incomplete (I/O errors and size limit): files read 0, skipped 2 \
-             (walk errors 1, metadata errors 0, read errors 0, over 4 bytes: 1)"
+            "file scan: 0 files read; 1 large archives skipped, over 4 bytes each (normal); 1 could not be read, named above (walk errors 1, metadata errors 0, read errors 0)"
         );
     }
 }

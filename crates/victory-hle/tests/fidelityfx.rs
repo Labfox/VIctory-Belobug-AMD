@@ -1,6 +1,7 @@
-//! Exercise FidelityFX 4 Quality through the retail title's descriptions and
-//! console objects, then read back the upscaled colour. Requires a host
-//! GPU and `VICTORY_FIDELITYFX_DIR`.
+//! Exercise FidelityFX Quality (FSR 3.1 by default, `VICTORY_FSR_VERSION=4`
+//! for FSR 4) through the retail title's descriptions and console objects,
+//! then read back the upscaled colour. Requires a host GPU and
+//! `VICTORY_FIDELITYFX_DIR`.
 #![cfg(windows)]
 
 use std::ffi::c_void;
@@ -490,9 +491,17 @@ fn the_titles_upscaler_runs_on_the_host() {
     eprintln!("provider {:#x} {:?}", provider.id, unsafe {
         std::ffi::CStr::from_ptr(provider.name)
     });
-    // FSR 4.1.2 where the SDK offers it for this card, FSR 3.1 otherwise.
-    let name = unsafe { std::ffi::CStr::from_ptr(provider.name) }.to_bytes();
-    assert!(name.starts_with(b"4.1.2") || name.starts_with(b"3.1."));
+    // FSR 3.1 by default (VICTORY_FSR_VERSION unset or 3), even where the
+    // card has FSR 4; with VICTORY_FSR_VERSION=4, FSR 4.1.2 where the SDK
+    // offers it for this card, FSR 3.1 otherwise.
+    // SAFETY: as above.
+    let name = String::from_utf8_lossy(unsafe { std::ffi::CStr::from_ptr(provider.name) }.to_bytes()).into_owned();
+    let number = name.trim_start_matches(|c: char| !c.is_ascii_digit());
+    use victory_hle::modules::fidelityfx::FsrVersion;
+    match FsrVersion::requested().unwrap() {
+        FsrVersion::Fsr3_1 => assert!(number.starts_with("3.1."), "{name}"),
+        FsrVersion::Fsr4 => assert!(number.starts_with("4.1.2") || number.starts_with("3.1."), "{name}"),
+    }
     // Two frames: the first resets the history.
     for reset in [1, 0] {
         upscaling.reset = reset;

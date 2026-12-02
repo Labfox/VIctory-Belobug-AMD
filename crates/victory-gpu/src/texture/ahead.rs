@@ -105,9 +105,8 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     }
     // (`VICTORY_RESIDENCY=1`: less on its way with 32 GiB of RAM or less,
     // none while commit is short.)
-    let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
     if !crate::residency::allow_staging_growth(false)
-        || BYTES.load(Relaxed) >= most
+        || busy()
         || copy.flags() & 0x7 != 0
         || copy.state.load(Relaxed) != 0
         || copy.grown.load(Relaxed)
@@ -142,8 +141,102 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
 
 /// Sends a job of [`take`] on its way.
 pub(crate) fn send(job: &Arc<Job>) {
+    *OUT.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
     QUEUE.0.lock().unwrap_or_else(|e| e.into_inner()).push_back(job.clone());
     QUEUE.1.notify_one();
+}
+
+/// Jobs sent and not finished yet, what waits for them called included.
+static OUT: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// The bytes on their way at most ([`MOST`]).
+fn most() -> u64 {
+    if crate::residency::limited_host_ram() { 32 << 20 } else { MOST }
+}
+
+/// Whether [`take`] turns down every texture now for the bytes on their way.
+pub(crate) fn busy() -> bool {
+    BYTES.load(Relaxed) >= most()
+}
+
+/// Waits until [`busy`] is not, or until `until`; whether it is not.
+pub(crate) fn wait_room(until: std::time::Instant) -> bool {
+    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    while busy() {
+        let now = std::time::Instant::now();
+        if now >= until {
+            return false;
+        }
+        let wait = (until - now).min(std::time::Duration::from_millis(5));
+        way = LANDED.wait_timeout(way, wait).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    true
+}
+
+/// How long the submissions of a frame wait in all for uploads on their way,
+/// in microseconds (`VICTORY_TEXTURES_LAND_US`, 1,000; 0: not at all, as
+/// before): [`land`].
+pub(crate) fn land_us() -> u64 {
+    static US: OnceLock<u64> = OnceLock::new();
+    *US.get_or_init(|| std::env::var("VICTORY_TEXTURES_LAND_US").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1_000))
+}
+
+/// Since the start: submissions that waited ([`land`]), the microseconds, and
+/// those of them by whose end everything on its way was there.
+pub(crate) static LANDED_FOR: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Microseconds of a frame's `most` that are left after `spent` of frame
+/// `of`, at frame `frame`.
+fn land_left(most: u64, frame: u64, of: u64, spent: u64) -> u64 {
+    if frame == of { most.saturating_sub(spent) } else { most }
+}
+
+/// Called before a submission is handed to the card: the uploads on their
+/// way land first, for as long as the frame's share lasts ([`land_us`]), so
+/// the slots that wait for them show their texture when the submission's
+/// draws read them. An upload takes 0.3 ms from its asking in the mean, and
+/// the passes ask for them while the lists are recorded, so most are there
+/// by now; those still on their way are the slots that show the stand-in for
+/// a frame. (401,523 of the 415,000 slots shown after their upload in
+/// play-20261128-164643-fast-softpages showed it meanwhile, 0.48 frames in
+/// the mean.)
+pub(crate) fn land() {
+    let most = land_us();
+    if most == 0 || *OUT.0.lock().unwrap_or_else(|e| e.into_inner()) == 0 {
+        return;
+    }
+    static SPENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let frame = crate::frame::current();
+    let left = land_left(most, frame, SPENT[0].load(Relaxed), SPENT[1].load(Relaxed));
+    if left == 0 {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let _waits = crate::timeline::span("a submission waits for textures on their way");
+    let there = wait_idle(began + std::time::Duration::from_micros(left));
+    let took = began.elapsed().as_micros() as u64;
+    if SPENT[0].swap(frame, Relaxed) == frame {
+        SPENT[1].fetch_add(took, Relaxed);
+    } else {
+        SPENT[1].store(took, Relaxed);
+    }
+    LANDED_FOR[0].fetch_add(1, Relaxed);
+    LANDED_FOR[1].fetch_add(took, Relaxed);
+    LANDED_FOR[2].fetch_add(u64::from(there), Relaxed);
+}
+
+/// Waits until every job sent has run and called what waited for it, or
+/// until `until`; whether they have.
+pub(crate) fn wait_idle(until: std::time::Instant) -> bool {
+    let mut out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
+    while *out > 0 {
+        let now = std::time::Instant::now();
+        if now >= until {
+            return false;
+        }
+        out = OUT.1.wait_timeout(out, until - now).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    true
 }
 
 /// A list is about to record an upload into `copy`: one on its way here runs
@@ -292,6 +385,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
+        job.staging.note_filled(&job.copy, 0);
         job.copy.ahead.store(DONE, Relaxed);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
@@ -322,6 +416,9 @@ fn finish(jobs: Vec<Arc<Job>>) {
         }
     }
     crate::descriptor::host::flip_now();
+    let mut out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
+    *out = out.saturating_sub(jobs.len() as u64);
+    OUT.1.notify_all();
 }
 
 /// Whether `resource`'s host copy was filled here: no list still brings what
@@ -338,6 +435,14 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_submissions_of_a_frame_share_one_wait() {
+        assert_eq!(land_left(1_000, 7, 6, 900), 1_000);
+        assert_eq!(land_left(1_000, 7, 7, 900), 100);
+        assert_eq!(land_left(1_000, 7, 7, 1_300), 0);
+        assert_eq!(land_left(0, 7, 6, 0), 0);
+    }
 
     /// The texels of a placed texture arrive by the copy queue, all levels of
     /// them, and what waits for them is called then; a second asking finds the

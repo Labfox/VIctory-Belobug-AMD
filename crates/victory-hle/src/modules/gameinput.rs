@@ -127,6 +127,19 @@ pub(crate) fn cursor_locked() -> bool {
     CURSOR_LOCKED.load(Ordering::Relaxed)
 }
 
+/// Whether the overlay's menu has the keyboard and the mouse
+/// (`victory_gpu::overlay`): the title then reads nothing held.
+fn overlay_captured() -> bool {
+    #[cfg(windows)]
+    {
+        victory_gpu::overlay::captured()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Parses an opt-in boolean environment variable (`1`, `true`, `yes`, `on`,
 /// ignoring surrounding whitespace and ASCII case).
 fn parse_env_flag(value: &str) -> bool {
@@ -354,7 +367,7 @@ pub struct Object {
 
 #[repr(C)]
 pub struct Device {
-    vtable: &'static Table<21>,
+    vtable: &'static Table<22>,
     hub: *const Hub,
     index: usize,
     info: DeviceInfo,
@@ -606,13 +619,18 @@ impl Hub {
     }
 
     /// Reads the host once; device callbacks run on the calling thread.
+    /// While the overlay's menu has the input every pad reads as at rest
+    /// (still connected), no key as held, and the mouse stand-in lets the
+    /// cursor go.
     fn poll(&self) {
+        let captured = overlay_captured();
         let (pads, keys, mouse) = {
             let mut source = lock(&self.source);
-            let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            let keys = source.keys();
+            let pads: [_; PADS] =
+                std::array::from_fn(|slot| source.pad(slot).map(|pad| if captured { PadState::default() } else { pad }));
+            let keys = if captured { Vec::new() } else { source.keys() };
             let stand_in_active = self.one_pad || pads.iter().all(Option::is_none);
-            let mouse = source.mouse_pad(stand_in_active);
+            let mouse = source.mouse_pad(stand_in_active && !captured);
             (pads, keys, mouse)
         };
         let events = self
@@ -812,6 +830,10 @@ extern "system" fn current_reading(
     device: *const Device,
     out: Out,
 ) -> HRESULT {
+    // A change of the title's settings the overlay's menu asked for may be
+    // taken here, on the title's thread (one load while none waits).
+    #[cfg(windows)]
+    victory_gpu::overlay::feed::title_thread_point();
     let hub = hub(this);
     let state = hub.state();
     let newest = |i: usize| {
@@ -1166,7 +1188,9 @@ extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
     E_NOTIMPL
 }
 
-static DEVICE: Table<21> = Table([
+/// The device interface (`GameInput.h`, `IGameInputDevice`): 22 methods, up
+/// to exclusive raw access taken (0xa0) and given back (0xa8).
+static DEVICE: Table<22> = Table([
     no_interface as *const (),        // 0x00
     add_ref as *const (),             // 0x08 AddRef
     add_ref as *const (),             // 0x10 Release
@@ -1187,7 +1211,8 @@ static DEVICE: Table<21> = Table([
     unsupported::<0x88> as *const (), //
     unsupported::<0x90> as *const (), //
     unsupported::<0x98> as *const (), //
-    unsupported::<0xa0> as *const (), //
+    unsupported::<0xa0> as *const (), // exclusive raw access
+    unsupported::<0xa8> as *const (), //
 ]);
 
 fn reading<'a>(this: *const Reading) -> &'a Reading {
@@ -1709,10 +1734,23 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
     use crate::HleResolver;
     use crate::HostPolicy;
     use victory_loader::Provenance;
     use victory_pe::ImportSymbol;
+
+    /// The interface tables are as long as the header's: input 22 (to
+    /// 0xa8), device 22 (to 0xa8), reading 25 (to 0xc0).
+    #[test]
+    fn tables_are_the_headers_length() {
+        assert_eq!(INPUT.0.len() * 8, 0xb0);
+        assert_eq!(DEVICE.0.len() * 8, 0xb0);
+        let device: extern "system" fn(*const c_void) -> HRESULT =
+            // SAFETY: the slot holds a method of that shape.
+            unsafe { std::mem::transmute(DEVICE.0[0xa8 / 8]) };
+        assert_eq!(device(std::ptr::null()), E_NOTIMPL);
+    }
 
     #[derive(Default)]
     struct FakeHost {

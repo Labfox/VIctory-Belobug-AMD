@@ -253,3 +253,78 @@ fn permlane_rows_and_inactive_sources() {
         eprintln!("no SM 6.6 device with 32-lane rows; GPU checks skipped");
     }
 }
+
+/// `QuadReadAcrossX` inside a branch as the console compiler writes it (GDK
+/// 2610, wave64): the branch is a `v_cmpx` with no jump, the read a DPP move
+/// with `quad_perm:[1,0,3,2] bound_ctrl:1 fi:1`, so a lane whose partner left
+/// the branch reads the partner's register as it was (the compiler sets FI on
+/// every quad permutation; the title's 27,665 all have it). Here lanes 1-3 of
+/// each quad stay: lane 1 reads lane 0's old value, lanes 2 and 3 each other's
+/// new one, lane 0 keeps 7.
+#[test]
+fn quad_read_in_a_branch_reads_the_left_lanes_register() {
+    let program = |wave64: bool| {
+        let mut native = native(false, false, false, false, wave64);
+        let mov = |dst: u32, src: u32| 0x7E00_0200 | dst << 17 | src;
+        let words = [
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
+            125 << 25,   // s_load_dwordx4 s[8:11], s[4:5], 0
+            0x340E_0082, // v_lshlrev_b32 v7, 2, v0
+            0x4A02_00FF,
+            BASE, // v_add_nc_u32 v1, BASE, v0
+            mov(2, 128 + 7),
+            if wave64 { 0xBE8C_047E } else { 0xBE8C_037E }, // s_mov s12, exec
+            0x3606_0283, // v_and_b32 v3, 3, v1
+            0x7DAA_0680, // v_cmpx_ne_u32 exec, 0, v3
+            0xD746_0001,
+            0x0405_0301, // v_lshl_add_u32 v1, v1, 1, v1
+            0x7E04_02FA,
+            0xFF0C_B101, // v_mov_b32 v2, v1 quad_perm:[1,0,3,2] bound_ctrl:1 fi:1
+            if wave64 { 0xBEFE_040C } else { 0xBEFE_030C }, // s_mov exec, s12
+            0x38 << 26 | 0x1C << 18 | 1 << 12,
+            0x80 << 24 | 2 << 16 | 2 << 8 | 7, // buffer_store_dword v2, v7, s[8:11], 0 offen
+            0xBF81_0000,
+        ];
+        native.code = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        native
+    };
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for (backend, warp) in [("hardware", false), ("WARP", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {backend}; skipped");
+            continue;
+        };
+        if !host.runs_wave32() {
+            // (WARP's waves are of 4 lanes: no console wave fits one.)
+            eprintln!("{backend}: no 32-lane waves, skipped");
+            continue;
+        }
+        for wave64 in [false, true] {
+            let shader = lowered(&program(wave64), 0).expect("lower");
+            let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+            let ud = vec![0; shader.user_data_dwords() as usize];
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(ud))],
+                        views: &[View::RawUav(THREADS)],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .expect("dispatch");
+            for t in 0..THREADS {
+                let want = match t % 4 {
+                    0 => 7,
+                    1 => BASE + t - 1,
+                    2 => 3 * (BASE + t + 1),
+                    _ => 3 * (BASE + t - 1),
+                };
+                assert_eq!(out[0][t as usize], want, "{backend} wave64={wave64} lane={t}");
+            }
+        }
+    }
+}

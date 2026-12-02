@@ -61,26 +61,56 @@ with the presented one.
 | `--batch-clamps` / `--batch-clamps 2` | argument clamps in batches, as `VICTORY_INDIRECT_BATCH=2` / `=1` does |
 | `--skip-hash-passes` | no compare/rehash passes over card buffers |
 | `--no-barriers` | no unordered-access barriers |
-| `--merge-barriers` | joins barrier calls with no work between them |
+| `--merge-barriers` | joins barrier calls with no work between them; with `VICTORY_REPLAY_MERGE_QUIET=1` only those the renderer's `VICTORY_JOIN_BARRIERS_MORE` joins (only root signatures, pipelines, view heaps and root constants between, or a call right after one that changes the same resource) |
 | `--buffers vram` / `sysmem` | all buffers in the card's / the PC's memory |
 | `--only-buffers <what>` | with `--buffers`: only the buffers all of these match: `name=<text>`, `min=<bytes>`, `max=<bytes>`, `seen=No`, `Cached` or `Combined`, `id=<a>..<b>`, or `!` and one of them (repeatable) |
 | `--listing 3..7` | only writes the frame's buffers and those lists' commands |
 | `--one-submit` | one `ExecuteCommandLists`, with a full wait between the former ones |
+| `--join-parts <n>` | 1: the copies of what the CPU wrote in the call of the submission after them (as the host's own copies are); more: so many submissions in one call, a full wait between two (`VICTORY_JOIN_SEND`) |
+| `--join-quiet` | submissions with no copies of what the CPU wrote before them in the call of the one before, a full wait between |
+| `--join-clamps` | leaves out the batched clamp passes that wide batches (`VICTORY_INDIRECT_BATCH_WIDE`) join to the one before: after a full table or for a new source, with nothing of the title's between that ends a batch; their arguments are kept from a first run |
+| `--clamp-scan` | the batched clamps run by this build's pass of one group (`VICTORY_CLAMP_SCAN`) |
+| `--merge-clamp-barriers` | joins each clamp's first barrier call to the call right before it (`VICTORY_JOIN_CLAMP_BARRIERS`) |
+| `--reflect <share>[,<most>[,<least>[,<outdoors>[,<skylit>]]]]` | the reflections' stand-in (`VICTORY_REFLECT_STANDIN`, docs/fork-ray-tracing.md) after each `CS_TemporalResolve2_Opaque`, with the cells and points of the indirect light's stand-in the capture has (recorded with `VICTORY_AMBIENT=<share>`); `<outdoors>` 0: sky in the view does not count as out of doors, only the title's own diffuse light does (as when looking down at the road; it needs `--ambient`), -1: nothing does (what the bound does indoors); `<skylit>` 1 (default): either counts only where the title's own light is the sky's (`VICTORY_REFLECT_SKYLIT`), 0: as before. The report gives the title's own light against the screen's and against the sky probe's (with `--ambient` for captures whose stand-in did not tally it) |
+| `--ambient-depth <dwords>` | the indirect light's stand-in of the capture reads the depth there in the title's table (688: the depth plane; captures before 2026-11-28 have the stencil's, 464) |
+| `--ambient <share or recorded>[,old][,light=<light>][,before]` | this build's stand-in for the diffuse light in place of the one the capture has (after `CS_CacheScreenSpaceRadiance` and `CS_ScreenProbes_TemporalResolve`), with that share of the estimate (`recorded`: as recorded; a small share stands for a view whose estimate fell, as when looking down at the road; 0: the title's own light); `,old`: the capture's own passes with that share; `,light=<light>`: a bright region of that light (24 cells right of the middle, 1 % of the screen) added to what the stand-in sees, as a sign coming into view; `,before`: the estimate as before it was made robust to bright regions. The report gives the title's own light it found (the median of its diffuse resolve) against the screen's slow mean, and the fill light at the points away from the bright region's place and next to it |
 | `--only 3..7` | runs these lists; of the others only barriers |
 | `--no-merge` | copies of what the CPU wrote also overwrite the card's own results (below) |
 | `--skip-shader <text>` | leaves out what runs pipelines with the text in their name or DXIL hash (repeatable) |
 | `--shaders <folder>` | takes shaders from the folder where it has them: `<hash>.dxil`, by the hash the runtime names the title's shader by (a pass of ours: its own DXIL hash); with `--compare --shaders-b <folder>` a second set, turn by turn with the first |
-| `--retranslate <folder>` | only writes that folder: the capture's shaders translated by this build with the `VICTORY_*` switches of this run (`--view-limit`, `--raw-views`: the view heap's null slot and where raw views start, as the capture's shaders have them) |
+| `--retranslate <folder>` | only writes that folder: the capture's shaders translated by this build with the `VICTORY_*` switches of this run (`--view-limit`, `--raw-views`: the view heap's null slot and where raw views start, as the capture's shaders have them; capture-2's are `2097151` and `2097152`). Containers not yet kept beside the capture are looked for in the title's files each time; `VICTORY_RETRANSLATE_KEPT=1` takes only the kept ones |
 | `--no-restore` | leaves what a loop changed, and makes no copies to restore from (of a capture that does not fit in the card's memory with them) |
 | `--pace <ms>` | a wait after each submission sent: the card stands idle between them, as in a game that prepares the next one |
 | `--awake` | keeps the card's clocks up (`VICTORY_CARD_AWAKE=1`) |
-| `--breadcrumbs` | the system's breadcrumbs (`VICTORY_D3D12_DRED=light`) |
-| `--debug-layer` | D3D12's debug layer; its errors in the report |
+| `--breadcrumbs` | the system's breadcrumbs and page-fault data (device-removed data) |
+| `--debug-layer` | D3D12's debug layer; its errors in the report. Lists it finds wrong as they are made are not sent; `VICTORY_REPLAY_GBV=1` adds GPU-based validation (very slow) |
+| `--load-only` | makes the objects and puts their contents back (copies alone), and stops |
+| `--names <known-shaders.bin>` | only writes `names.txt` in the capture: each title shader's program name from its container (the cache's `pipelines\known-shaders.bin`, then the title's files, `VICTORY_GAME_DIR`), and `traces` for those that run the ray-tracing node test. Reports then name pipelines by it, detailed timing lists the costliest lists, and `--skip-shader` takes the names (`"(traces)"`: every program that traces rays) |
 
-Use the median of several loops; the first is slower. An experiment that
+**Shader sets compared turn by turn are not alike**: with `--shaders-b` a
+copy of `--shaders`, the second side's mesh draws, draws and indirect draws
+took ~5.3 ms more (capture-2, three runs). Compare sets on the first side
+(`--shaders`) across runs (docs/card-time.md, third pass).
+
+Use the median of several loops (9), with `--awake`: without it the card's
+clocks fall between runs (capture-2: 49-51 ms instead of 33.9, with loops from
+43 to 56 ms), and the first loops are slower anyway. Watch the note on the
+card's memory: over the budget, the system moves memory and single passes
+become 20-30 times slower (docs/card-time.md). An experiment that
 leaves out waits or work can draw another picture and, with wild data, lose
 the device: save work in other programs first. Do not run the title at the
 same time.
+
+**A capture not replayed before**: the RX 9070 XT does not recover from a page
+fault (a hang of the whole machine is possible). First `--load-only
+--debug-layer --breadcrumbs`, then `--debug-layer --breadcrumbs --wait-lists`
+with `VICTORY_REPLAY_GBV=1` (and `--only` for a few lists at a time): each
+list is sent alone and waited for, and the run stops at the first list the
+validation finds wrong (shaders that read a texture in another layout, or a
+view of one kind as the other, are only said). Loading waits for each stage;
+a card lost says the stage or list, the debug layer's errors and, with
+`--breadcrumbs`, the fault's address with the resources there (by capture id)
+and where the lists stopped.
 
 ## What draws a pixel
 
@@ -122,23 +152,43 @@ report counts them). `--no-merge` runs the copies as recorded.
 | `--diverge [runs]` | runs each list this often from the very same memory, finds the first commands that make different memory of it, and says what differs (same values in another order: places given out); contents go to `diverge` in the capture |
 | `--diverge-picture [runs]` | from each list on, runs the rest this often from the same memory: where the pictures start to agree, what lies before decides. `--lists 76 --commands 0..900 --step 8` goes into one list |
 | `--diverge 10 --lists 76 --draws <text>` | each draw of the pipelines named, alone, this often: how many outcomes, and what it reads |
-| `--watch <id>:<offset>:<bytes>` | which lists (with `--lists`: commands) change those words |
+| `--watch <id>:<offset>:<bytes>` | which lists (with `--lists`: commands) change those words; `--watch-merged`: the copies of what the CPU wrote merged as a plain run merges them, not as recorded |
 | `--slots <list>:<command>` | the heap slots its constants name |
 | `--check-written` | that everything the frame changes is put back |
 | `--upcopies` | runs the frame twice: which words the copies of the CPU's sides of card buffers bring that the card holds another value of (those the card wrote alike in both runs are the ones to look at), and which pieces shaders wrote that were not declared as written. The live check is `VICTORY_UPCOPY_CHECK=1` (`host/upcheck.rs`) |
-| `--flow <lists>` | what the dispatches (`--flow-draws`: draws too) have bound: pipeline, root arguments, heap slots their constants lead to; no device is made |
+| `--flow <lists>` | what the dispatches (`--flow-draws`: draws too) have bound: pipeline, root arguments, heap slots their constants lead to; `--flow-at 1,2,3`: those view heap slots too, as each list's submission has them (views shaders pick by an index they read); no device is made |
 | `--images <folder>` | runs the frame once and saves the textures its shaders write (or `--texture <id>[.<sub>]`, repeatable) as pictures, with least, mean and greatest values; `--raw`: the values too; of a buffer named, its bytes |
 | `--until <list>:<command>` | nothing but barriers after that command |
 | `--dump <text>` | the DXIL of the pipelines named, in `shaders` |
+| `--poke <id>:<offset>:<bytes>[*<n>]` | puts bytes (hexadecimal, in memory order: `003c` is the half 1.0) over a buffer wherever the capture's copies bring them, its contents at the start and what the CPU wrote between submissions, `*<n>` repeating them: what a pass makes of other inputs, as the title would have given them (repeatable; the report says how many bytes it put) |
+
+`--listing` also says where `contents.bin` holds each resource's contents
+and which buffers' bytes the CPU wrote before each submission (and where in
+`deltas.bin`).
+
+What the face network makes of its controls, for example (capture-1: the
+face's 160 controls are halves 800 to 959 of #56405). Captures recorded before
+the sizes of views in tables were entered (`VICTORY_TABLE_SIZES`) show the face
+at rest whatever its controls: of it only lashes, brow hair and eyes move. Their
+skin moves with the head's skinning shader (`36e010b53acffd77`) translated
+again with `VICTORY_SIZE_FROM_TABLE=0` (`--retranslate`, then `--shaders`):
+
+    victory replay <capture> --poke 56405:658:00bc*2 --loops 1 --image closed.png
 
 The `--diverge` family runs the recorded copies without the merge.
 
 ## Limits
 
 - Not recorded, but reported when used: reserved (tiled) resources, bundles,
-  ray tracing, render passes, enhanced barriers, predication, stream output,
+  ray tracing, render passes, predication, stream output,
   `ClearUnorderedAccessView`, shading rate, newer creation methods
   (`CreateCommittedResource1` and on).
+- Enhanced barriers (`ID3D12GraphicsCommandList7::Barrier`; the host layer
+  makes global ones) are recorded and replayed as they were; layouts they give
+  textures are not followed as states are. Captures made before this have
+  them under "not recorded"; such a capture replays without those waits.
+- Memory the host made not resident (`VICTORY_WAIT_RESIDENT`) is made
+  resident.
 - Not kept: contents of multisampled textures, of textures in memory the CPU
   sees, and of texture levels over 256 MB; resources of other queues' work.
 - Texture states come from the barriers seen. A resource that overlaps the

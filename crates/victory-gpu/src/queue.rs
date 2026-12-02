@@ -4,7 +4,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
+use crate::object::{self, E_INVALIDARG, E_NOTIMPL, HRESULT, Iid, Object, QUEUE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
@@ -725,6 +725,69 @@ extern "system" fn signal2_x(
 }
 /// Markers and events only matter to profilers.
 extern "system" fn marker(_: This) {}
+
+/// The GPU and CPU clocks read together `(gpu, cpu)`: the GPU's in
+/// [`TIMESTAMP_FREQUENCY`] ticks, the CPU's performance counter.
+extern "system" fn clock_calibration(_: This, gpu: *mut u64, cpu: *mut u64) -> HRESULT {
+    if gpu.is_null() || cpu.is_null() {
+        return E_INVALIDARG;
+    }
+    Written::GpuTimestamp.write(gpu.cast(), 8);
+    Written::SystemTimestamp.write(cpu.cast(), 8);
+    S_OK
+}
+
+/// The title's suspend hook `(flags)`: on the console it drains the queue,
+/// saves the GPU's state and drops the frame schedule before the title
+/// acknowledges a suspend; nothing is called on the queue until
+/// [`resume_x`]. Our submissions are run as they come and nothing is lost
+/// on a host suspend, so it only succeeds (it used to fail with
+/// `E_NOTIMPL`, which the title may take as a failed suspend;
+/// `VICTORY_QUEUE_SUSPEND=0` answers `E_NOTIMPL` again, for both).
+extern "system" fn suspend_x(this: This, flags: u32) -> HRESULT {
+    tracing::info!(
+        kind = if this.is_null() { u32::MAX } else { queue(this).kind },
+        flags,
+        "the title suspends a queue (SuspendX)"
+    );
+    suspend_answer()
+}
+
+/// The end of a suspend; the title schedules its frames again after it.
+extern "system" fn resume_x(this: This) -> HRESULT {
+    tracing::info!(
+        kind = if this.is_null() { u32::MAX } else { queue(this).kind },
+        "the title resumes a queue (ResumeX)"
+    );
+    suspend_answer()
+}
+
+/// What SuspendX and ResumeX answer: S_OK, or `E_NOTIMPL` as before with
+/// `VICTORY_QUEUE_SUSPEND=0`.
+fn suspend_answer() -> HRESULT {
+    static ANSWER: std::sync::OnceLock<HRESULT> = std::sync::OnceLock::new();
+    *ANSWER.get_or_init(|| {
+        if std::env::var("VICTORY_QUEUE_SUSPEND").is_ok_and(|v| v.trim() == "0") {
+            E_NOTIMPL
+        } else {
+            S_OK
+        }
+    })
+}
+
+/// Signal with cache flushes `(fence, value, flush flags)`: our work is
+/// coherent when it has run, so a plain signal.
+extern "system" fn signal_x(this: This, fence: This, value: u64, _flush: u32) -> HRESULT {
+    signal(this, fence, value)
+}
+
+/// Wait with sync settings for the top of the pipe `(fence, value, sync)`.
+extern "system" fn wait_x(this: This, fence: This, value: u64, _sync: *const u8) -> HRESULT {
+    wait(this, fence, value)
+}
+
+/// TLB invalidation and kickoff: nothing to do for work run on the host.
+extern "system" fn nothing(_: This) {}
 extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if fence.is_null() {
         return E_INVALIDARG;
@@ -901,6 +964,12 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
+/// The title's presents so far (its next is this plus one).
+#[cfg(windows)]
+pub(crate) fn title_presents() -> u64 {
+    FRAMES.load(Ordering::Relaxed)
+}
+
 #[cfg(feature = "diagnostics")]
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
@@ -1068,11 +1137,17 @@ extern "system" fn present(
     S_OK
 }
 
+/// What [`frame_ends`] last found of the switches of `crate::cores` that
+/// `VICTORY_AB` may change.
+#[cfg(all(windows, feature = "diagnostics"))]
+static AB_WAS: [std::sync::atomic::AtomicU32; 4] = [const { std::sync::atomic::AtomicU32::new(0) }; 4];
+
 /// Diagnostics: the title's present is over.
 #[cfg(all(windows, feature = "diagnostics"))]
 fn frame_ends() {
     crate::timeline::presented();
     crate::faultbook::frame();
+    crate::flash::presented();
     crate::ab::presented(|switch, was, will| {
         if switch == "VICTORY_ASYNC_SUBMIT" && was && !will {
             behind::leave();
@@ -1088,6 +1163,16 @@ fn frame_ends() {
         static WAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if WAS.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
             crate::cores::settle();
+        }
+    }
+    let switches = ["VICTORY_TITLE_FREE", "VICTORY_LANE_PRIORITY", "VICTORY_LIST_PRIORITY", "VICTORY_LIST_OTHER"];
+    for (switch, was) in switches.into_iter().zip(&AB_WAS) {
+        // (0: not known yet, 1: off, 2: on.)
+        if let Some(on) = crate::ab::pick(switch) {
+            let now = 1 + u32::from(on);
+            if was.swap(now, std::sync::atomic::Ordering::Relaxed) != now {
+                crate::cores::settle();
+            }
         }
     }
 }
@@ -1173,6 +1258,20 @@ pub(crate) struct PageBatch {
 /// Bytes per mapped page.
 const PAGE: u64 = 64 << 10;
 
+/// `VICTORY_COPY_IN_ORDER=1`: see [`copy_page_mappings`].
+fn in_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_COPY_IN_ORDER").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "page-mapping copies wait until the submissions made before them are prepared (VICTORY_COPY_IN_ORDER=1, a diagnostic)"
+            );
+        }
+        on
+    })
+}
+
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
 /// pages of a pool (memory the title mapped physical pages into) at the
 /// batches' addresses. The title streams textures into pool pages
@@ -1194,6 +1293,15 @@ extern "system" fn copy_page_mappings(
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's CopyPageMappings");
+    // On the console the copy is on the queue's timeline, after a flush of
+    // the pipeline: what was submitted before it sees the mappings of before.
+    // Here what our thread has not prepared yet of those submissions would
+    // read the new ones (VICTORY_SOFT_PAGES makes the change at once).
+    // `VICTORY_COPY_IN_ORDER=1` (a diagnostic, off by default) has those
+    // prepared first.
+    if in_order() {
+        before_sync();
+    }
     let batches = (count > 0).then(|| {
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
@@ -1247,9 +1355,11 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
 }
 
 /// The queue methods by their slot in older titles' queues (the 2020-era
-/// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
-/// then console ones).
-const METHODS: [(usize, *const ()); 15] = [
+/// layout): IUnknown 3, object 4, device child 1, queue 28 (12 as on PC,
+/// then console ones). The GDK's gen9 header has the newer layout (see
+/// [`newer_slot`]): 38 slots, the last two (live debugging, WaitX) only
+/// there.
+const METHODS: [(usize, *const ()); 22] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1260,7 +1370,14 @@ const METHODS: [(usize, *const ()); 15] = [
     (14, signal as *const ()),               // 0x70
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
+    (17, clock_calibration as *const ()),    // 0x88
+    (21, suspend_x as *const ()),            // 0xa8 (newer 0xb8)
+    (22, resume_x as *const ()),             // 0xb0
+    (23, signal_x as *const ()),             // 0xb8
+    (24, nothing as *const ()),              // 0xc0 invalidate graphics TLB
+    (25, nothing as *const ()),              // 0xc8 kickoff
     (26, desc as *const ()),                 // 0xd0
+    (35, wait_x as *const ()),               // 0x118 (newer 0x128)
     (29, copy_page_mappings as *const ()),   // 0xe8 page mapping batch
     (30, present as *const ()),              // 0xf0
     (33, execute_x as *const ()),            // 0x108
@@ -1278,19 +1395,28 @@ const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
 
-const fn queue_table(newer: bool) -> [*const (); 36] {
-    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 36>());
+const fn queue_table(newer: bool) -> [*const (); QUEUE_SLOTS] {
+    let mut f = object::d3d12_object(object::missing_table::<QUEUE, QUEUE_SLOTS>());
     let mut i = 0;
     while i < METHODS.len() {
         let (slot, method) = METHODS[i];
         f[if newer { newer_slot(slot) } else { slot }] = method;
         i += 1;
     }
+    if newer {
+        // InsertGpuMarker and InsertTimingMarker, profiler markers.
+        f[14] = marker as *const ();
+        f[15] = marker as *const ();
+    }
     f
 }
 
-static FUNCTIONS: Table<36> = Table(queue_table(false));
-static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
+/// Longer than the 38 slots of the newest layout, so that a method past it
+/// logs instead of jumping past the table.
+const QUEUE_SLOTS: usize = 44;
+
+static FUNCTIONS: Table<QUEUE_SLOTS> = Table(queue_table(false));
+static NEWER_FUNCTIONS: Table<QUEUE_SLOTS> = Table(queue_table(true));
 
 #[cfg(test)]
 mod tests {
@@ -1362,6 +1488,23 @@ mod tests {
         assert_eq!(old[14], new[16]); // signal 0x70 → 0x80
         assert_eq!(old[30], new[32]); // present 0xf0 → 0x100
         assert_eq!(new[35], execute_x as *const ()); // 0x118
+    }
+
+    /// The newer layout as the GDK's gen9 header gives it, for the slots
+    /// past the PC ones the title calls or may call.
+    #[test]
+    fn newer_queue_slots_follow_the_gdk() {
+        let new = queue_table(true);
+        assert_eq!(new[0xb8 / 8], suspend_x as *const ()); // SuspendX(flags)
+        assert_eq!(new[0xc0 / 8], resume_x as *const ());
+        assert_eq!(new[0xc8 / 8], signal_x as *const ());
+        assert_eq!(new[0xd8 / 8], nothing as *const ()); // KickoffX
+        assert_eq!(new[0xe0 / 8], desc as *const ());
+        assert_eq!(new[0x98 / 8], clock_calibration as *const ());
+        assert_eq!(new[0x128 / 8], wait_x as *const ());
+        assert_eq!(new[0x70 / 8], marker as *const ());
+        assert_eq!(suspend_x(std::ptr::null(), 0), S_OK);
+        assert_eq!(resume_x(std::ptr::null()), S_OK);
     }
 
     #[test]

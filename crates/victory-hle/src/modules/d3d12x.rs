@@ -19,7 +19,8 @@ extern "system" fn create_device(
 ) -> HRESULT {
     victory_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
     victory_gpu::resource::use_page_mapper(super::xmem::map_alias);
-    victory_gpu::resource::use_many_page_mapper(super::xmem::map_aliases);
+    // (In the call, or beside it with VICTORY_ASYNC_ALIAS=1.)
+    victory_gpu::resource::use_many_page_mapper(super::xmem::map_aliases_later);
     #[cfg(windows)]
     victory_gpu::on_failure(host_gpu_failed);
     device::create(adapter, parameters, iid, out)
@@ -77,6 +78,19 @@ pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
     {
         let _ = container;
         Err("no shader cache on this host".into())
+    }
+}
+
+/// Current shader translation cache build key (hex), including active
+/// environment flags and host GPU capabilities.
+pub fn translation_key() -> String {
+    #[cfg(windows)]
+    {
+        victory_gpu::shader_cache::translation_hex()
+    }
+    #[cfg(not(windows))]
+    {
+        String::new()
     }
 }
 

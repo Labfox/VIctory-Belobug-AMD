@@ -30,6 +30,16 @@
 //! each with an edge flag above it, bit 31 culls); `param` entries with
 //! bit 7 are per-primitive outputs. One lane sends the output counts
 //! (`s_sendmsg` GS_ALLOC_REQ, m0 = vertices | primitives << 12).
+//!
+//! Geometry programs (the GS half of a merged ES+GS stage, see `native`)
+//! read their input vertices from LDS at the vertex offsets the hardware
+//! passes in v0 (vertices 0 and 1, 16 bits each) and v1 (vertex 2), in
+//! dwords; the primitive id is v2, the instance v3. Each LDS read is placed
+//! ([`Geometry::reads`]): its address must be a vertex offset times 4 plus a
+//! constant, so it reads row `d / 4`, channel `d % 4` of that vertex, `d`
+//! the dword from the vertex's start. Every LDS write is an output vertex's
+//! (all through one base address, the instruction's offsets naming the
+//! dword); `s_sendmsg` GS emit and cut end a vertex and a strip.
 
 use crate::ShaderError;
 use crate::gfx10::{Fields, Operand};
@@ -70,6 +80,24 @@ pub enum Input {
     MeshGroup,
     /// Mesh: s3, the wave's index in the group in bits 24-27.
     MergedWaveInfo,
+    /// Geometry: two input vertices' LDS offsets in dwords, 16 bits each
+    /// (0: v0, vertices 0 and 1; 1: v1, vertices 2 and 3; 2: v4, 4 and 5).
+    GsVertexOffsets(u8),
+    /// Geometry: the instance (`SV_GSInstanceID`), v3.
+    GsInstance,
+}
+
+/// How a geometry program reaches its vertices (see the module notes).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Geometry {
+    /// LDS reads of input vertices: the vertex (0-2) and the bytes from its
+    /// start, before the instruction's own offsets.
+    pub reads: Vec<(Site, u8, u32)>,
+    /// LDS writes of output vertices: the bytes from the output base, before
+    /// the instruction's own offsets.
+    pub writes: Vec<(Site, u32)>,
+    /// `s_sendmsg` sites and their immediates.
+    pub messages: Vec<(Site, u16)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +218,8 @@ pub struct Io {
     /// Compute: how many SGPRs the hardware initializes
     /// ([`ComputeIo::initialized_sgprs`](crate::native::ComputeIo::initialized_sgprs)).
     pub initialized_sgprs: Option<u8>,
+    /// Geometry programs: their vertex reads and writes.
+    pub geometry: Option<Geometry>,
 }
 
 /// Raises the I/O of `p`, built from `native`'s patched code. Fails for
@@ -305,6 +335,16 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 (Reg::S(3), Input::MergedWaveInfo),
             ];
             (loaded, &[][..], &ms.outputs[..])
+        }
+        (StageIo::Gs(_), HwStage::Gs) => {
+            let loaded = vec![
+                (Reg::V(0), Input::GsVertexOffsets(0)),
+                (Reg::V(1), Input::GsVertexOffsets(1)),
+                (Reg::V(2), Input::PrimitiveId),
+                (Reg::V(3), Input::GsInstance),
+                (Reg::V(4), Input::GsVertexOffsets(2)),
+            ];
+            (loaded, &[][..], &[][..])
         }
         _ => return Err(unsupported(0, "I/O of this stage")),
     };
@@ -478,6 +518,13 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             }
         }
     }
+    if native.stage == HwStage::Gs {
+        if let Some(e) = io.exports.first() {
+            let at = p.blocks[e.site.0].insts[e.site.1].machine.offset;
+            return Err(unsupported(at, "an export in a geometry program"));
+        }
+        io.geometry = Some(geometry(p, &inputs, &defs)?);
+    }
     if first_halves.is_empty() {
         return Ok(io);
     }
@@ -525,6 +572,237 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         }
     }
     Ok(io)
+}
+
+/// A geometry program's LDS reads and writes and its messages (see the
+/// module notes and [`Geometry`]).
+fn geometry(
+    p: &Program,
+    inputs: &[(Value, Input)],
+    defs: &std::collections::HashMap<Value, Site>,
+) -> Result<Geometry, ShaderError> {
+    let unsupported = |offset, what| ShaderError::Unsupported { offset, what };
+    let mut g = Geometry::default();
+    let mut base: Option<Value> = None;
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            let at = inst.machine.offset;
+            let name = inst.name();
+            match &inst.fields {
+                Fields::Ds { addr, gds, .. } => {
+                    let read = name.starts_with("ds_read");
+                    if *gds || !(read || name.starts_with("ds_write")) {
+                        return Err(unsupported(at, "an LDS operation in a geometry program"));
+                    }
+                    let a = match addr {
+                        Some(Operand::Vector { reg, .. }) => inst.read(Reg::V(*reg)),
+                        _ => None,
+                    };
+                    let a = a.ok_or(unsupported(at, "an LDS access without an address"))?;
+                    let place = Tracer { p, inputs, defs }.value(a, 0);
+                    if read {
+                        match place {
+                            Some(Sym::Vertex { v, shl: 2, add }) if v < 3 => {
+                                g.reads.push(((b, i), v, add));
+                            }
+                            _ => {
+                                return Err(unsupported(
+                                    at,
+                                    "a geometry program's LDS read that is no input vertex's",
+                                ));
+                            }
+                        }
+                    } else {
+                        if matches!(place, Some(Sym::Vertex { .. } | Sym::Packed { .. })) {
+                            return Err(unsupported(at, "a geometry program's write to its input"));
+                        }
+                        if *base.get_or_insert(a) != a {
+                            return Err(unsupported(
+                                at,
+                                "a geometry program's outputs written through two addresses",
+                            ));
+                        }
+                        g.writes.push(((b, i), 0));
+                    }
+                }
+                Fields::Sopp { imm } if name == "s_sendmsg" => g.messages.push(((b, i), *imm)),
+                _ => {}
+            }
+        }
+    }
+    Ok(g)
+}
+
+/// A geometry program's LDS address as a function of its vertex offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sym {
+    Const(u32),
+    /// Two vertex offsets (`Input::GsVertexOffsets`) shifted left.
+    Packed {
+        pair: u8,
+        shl: u32,
+    },
+    /// Vertex `v`'s offset shifted left, plus a constant.
+    Vertex {
+        v: u8,
+        shl: u32,
+        add: u32,
+    },
+}
+
+struct Tracer<'a> {
+    p: &'a Program,
+    inputs: &'a [(Value, Input)],
+    defs: &'a std::collections::HashMap<Value, Site>,
+}
+
+impl Tracer<'_> {
+    fn value(&self, v: Value, depth: u32) -> Option<Sym> {
+        if depth > 16 {
+            return None;
+        }
+        if let Some(&(_, input)) = self.inputs.iter().find(|i| i.0 == v) {
+            return match input {
+                Input::GsVertexOffsets(pair) => Some(Sym::Packed { pair, shl: 0 }),
+                _ => None,
+            };
+        }
+        let &(b, i) = self.defs.get(&v)?;
+        let inst = &self.p.blocks[b].insts[i];
+        let (src, sdwa) = match &inst.fields {
+            Fields::Valu(valu) => {
+                if valu.dpp.is_some()
+                    || valu.neg != 0
+                    || valu.abs != 0
+                    || valu.clamp
+                    || valu.omod != 0
+                {
+                    return None;
+                }
+                if valu.sdwa.is_some_and(|s| s.dst_sel != 6) {
+                    return None;
+                }
+                (&valu.src[..], valu.sdwa.map(|s| s.src_sel))
+            }
+            Fields::Sop { src, .. } => (&src[..], None),
+            _ => return None,
+        };
+        let op = |k: usize| -> Option<Sym> {
+            let s = match *src.get(k)? {
+                Operand::Const(c @ 128..=192) => Sym::Const(u32::from(c) - 128),
+                Operand::Const(c @ 193..=208) => Sym::Const((192 - i32::from(c)) as u32),
+                Operand::Literal(x) => Sym::Const(x),
+                Operand::Vector { reg, .. } => self.value(inst.read(Reg::V(reg))?, depth + 1)?,
+                Operand::Scalar { code, .. } => self.value(inst.read(Reg::S(code))?, depth + 1)?,
+                _ => return None,
+            };
+            // SDWA word selects of a pair of offsets: one vertex.
+            match (sdwa.map(|s| s[k.min(1)]), s) {
+                (None | Some(6), s) => Some(s),
+                (Some(sel @ 4..=5), Sym::Packed { pair, shl: 0 }) => Some(Sym::Vertex {
+                    v: 2 * pair + (sel - 4),
+                    shl: 0,
+                    add: 0,
+                }),
+                (Some(4), Sym::Const(c)) => Some(Sym::Const(c & 0xFFFF)),
+                (Some(5), Sym::Const(c)) => Some(Sym::Const(c >> 16)),
+                _ => None,
+            }
+        };
+        let shl = |s: Sym, k: u32| match s {
+            Sym::Const(c) => Some(Sym::Const(c.checked_shl(k)?)),
+            Sym::Packed { pair, shl } => Some(Sym::Packed { pair, shl: shl + k }),
+            Sym::Vertex { v, shl, add } => Some(Sym::Vertex {
+                v,
+                shl: shl + k,
+                add: add.checked_shl(k)?,
+            }),
+        };
+        let add = |a: Sym, b: Sym| match (a, b) {
+            (Sym::Const(x), Sym::Const(y)) => Some(Sym::Const(x.wrapping_add(y))),
+            (Sym::Vertex { v, shl, add }, Sym::Const(c))
+            | (Sym::Const(c), Sym::Vertex { v, shl, add }) => Some(Sym::Vertex {
+                v,
+                shl,
+                add: add.wrapping_add(c),
+            }),
+            _ => None,
+        };
+        let times = |a: Sym, b: Sym| match (a, b) {
+            (Sym::Const(x), Sym::Const(y)) => Some(Sym::Const(x.wrapping_mul(y))),
+            (s, Sym::Const(c)) | (Sym::Const(c), s) if c.is_power_of_two() => {
+                shl(s, c.trailing_zeros())
+            }
+            _ => None,
+        };
+        match inst.name() {
+            "v_mov_b32" | "s_mov_b32" => op(0),
+            "v_lshlrev_b32" => match op(0)? {
+                Sym::Const(k) if k < 32 => shl(op(1)?, k),
+                _ => None,
+            },
+            "s_lshl_b32" => match op(1)? {
+                Sym::Const(k) if k < 32 => shl(op(0)?, k),
+                _ => None,
+            },
+            "v_and_b32" | "s_and_b32" => {
+                let (x, y) = (op(0)?, op(1)?);
+                let (s, m) = match (x, y) {
+                    (Sym::Const(m), s) | (s, Sym::Const(m)) => (s, m),
+                    _ => return None,
+                };
+                match s {
+                    Sym::Const(c) => Some(Sym::Const(c & m)),
+                    // The low offset: 16 bits.
+                    Sym::Packed { pair, shl } if shl < 16 && m == 0xFFFF << shl => {
+                        Some(Sym::Vertex {
+                            v: 2 * pair,
+                            shl,
+                            add: 0,
+                        })
+                    }
+                    // A mask that keeps every bit an offset can have.
+                    Sym::Vertex { v, shl, add: 0 }
+                        if shl < 16 && m & 0xFFFF << shl == 0xFFFF << shl =>
+                    {
+                        Some(Sym::Vertex { v, shl, add: 0 })
+                    }
+                    _ => None,
+                }
+            }
+            "v_lshrrev_b32" => match (op(0)?, op(1)?) {
+                (Sym::Const(16), Sym::Packed { pair, shl: 0 }) => Some(Sym::Vertex {
+                    v: 2 * pair + 1,
+                    shl: 0,
+                    add: 0,
+                }),
+                (Sym::Const(k), Sym::Const(c)) if k < 32 => Some(Sym::Const(c >> k)),
+                _ => None,
+            },
+            "v_bfe_u32" => match (op(0)?, op(1)?, op(2)?) {
+                (Sym::Packed { pair, shl: 0 }, Sym::Const(o @ (0 | 16)), Sym::Const(16)) => {
+                    Some(Sym::Vertex {
+                        v: 2 * pair + u8::from(o == 16),
+                        shl: 0,
+                        add: 0,
+                    })
+                }
+                _ => None,
+            },
+            "v_add_nc_u32" | "v_add_u32" | "s_add_u32" | "s_add_i32" => add(op(0)?, op(1)?),
+            "v_mul_u32_u24" | "v_mul_lo_u32" | "s_mul_i32" => times(op(0)?, op(1)?),
+            "v_mad_u32_u24" => add(times(op(0)?, op(1)?)?, op(2)?),
+            "v_lshl_add_u32" => match op(1)? {
+                Sym::Const(k) if k < 32 => add(shl(op(0)?, k)?, op(2)?),
+                _ => None,
+            },
+            "v_add_lshl_u32" => match op(2)? {
+                Sym::Const(k) if k < 32 => shl(add(op(0)?, op(1)?)?, k),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 /// The pixel input VGPRs that `addr` enables, with their meaning.

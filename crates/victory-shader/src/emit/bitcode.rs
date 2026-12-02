@@ -57,6 +57,9 @@ struct Global {
     space: u32,
     /// An internal constant with this initialiser (a constant table).
     init: Option<u32>,
+    /// With `init`: an internal variable of each invocation's own (HLSL
+    /// `static`), not a constant.
+    writable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -226,6 +229,16 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// Selects of legacy products (`select(a == 0 || b == 0, 0, a * b)`,
+    /// `VICTORY_LEGACY_MUL=late` or `data`) whose tests the clean-up drops
+    /// for factors it finds finite once every join is known
+    /// (`opt::Module::legacy`).
+    pub(crate) legacy: std::collections::HashSet<u32>,
+    /// With [`Module::legacy`]: what the program reads is taken to be finite
+    /// (`Module::finite_data`).
+    pub(crate) finite_reads: bool,
+    /// [`Module::nonfinite`], made once the joins are complete.
+    nonfinite_cache: Option<Vec<bool>>,
 }
 
 impl Module {
@@ -359,8 +372,19 @@ impl Module {
             ptr,
             space,
             init: None,
+            writable: false,
         });
         V::Global(self.globals.len() as u32 - 1)
+    }
+
+    /// An internal variable each invocation has its own of (HLSL `static`),
+    /// initialised with the constant `init`.
+    pub fn private_global(&mut self, name: &str, init: V) -> V {
+        let g = self.constant_global(name, init);
+        if let V::Global(n) = g {
+            self.globals[n as usize].writable = true;
+        }
+        g
     }
 
     /// An internal constant global initialised with the constant `init`.
@@ -634,7 +658,9 @@ impl Module {
         w.enter(MODULE_BLOCK, 3);
         w.record(1, &[1]); // VERSION: relative value ids
 
-        // Attribute groups 1-4 and one list per group.
+        // Attribute groups 1-4 and one list per group; 5 the entry's float
+        // denormal mode when one is asked for ([`super::f32_denorm`]).
+        let denorm = super::f32_denorm();
         w.enter(PARAMATTR_GROUP_BLOCK, 3);
         for (id, kinds) in [
             (1, &[18u64, 20][..]),
@@ -648,9 +674,18 @@ impl Module {
             }
             w.record(3, &r);
         }
+        if let Some(mode) = denorm {
+            // A string attribute (kind 4): key, 0, value, 0.
+            let mut r = vec![5, 0xFFFF_FFFF, 4];
+            r.extend(chars("fp32-denorm-mode"));
+            r.push(0);
+            r.extend(chars(mode));
+            r.push(0);
+            w.record(3, &r);
+        }
         w.exit();
         w.enter(PARAMATTR_BLOCK, 3);
-        for id in 1..=4 {
+        for id in 1..=if denorm.is_some() { 5 } else { 4 } {
             w.record(2, &[id]);
         }
         w.exit();
@@ -698,7 +733,7 @@ impl Module {
             // + 1, linkage (external 0, internal 3), log2 alignment + 1,
             // section]
             let (constant, init, linkage) = match g.init {
-                Some(i) => (1, first_const + u64::from(i) + 1, 3),
+                Some(i) => (u64::from(!g.writable), first_const + u64::from(i) + 1, 3),
                 None => (0, 0, 0),
             };
             w.record(
@@ -716,7 +751,11 @@ impl Module {
         for f in &self.funcs {
             // [type, cc, isproto, linkage, paramattr, align, section,
             // visibility, gc, unnamed_addr, prologue, dllstorage, comdat, prefix]
-            let attr = f.attr.map_or(0, |a| a as u64);
+            let attr = match f.attr {
+                Some(a) => a as u64,
+                None if f.body && denorm.is_some() => 5,
+                None => 0,
+            };
             w.record(
                 8,
                 &[

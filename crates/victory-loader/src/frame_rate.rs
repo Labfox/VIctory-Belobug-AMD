@@ -224,9 +224,95 @@ pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<
         .collect()
 }
 
+/// The timers' shortest step in seconds, `1 / rate` (data, a float).
+pub const MIN_STEP: usize = 0x6849844;
+
+/// Gives the title another rate while it runs (the overlay's menu): the
+/// reads [`apply`] patched, and what the title made of them before, its frame
+/// time and its timers' shortest step. Whether all were there to change.
+///
+/// # Safety
+/// The image at `base` is mapped, `size` bytes of it.
+#[cfg(windows)]
+pub unsafe fn set_rate(base: usize, size: usize, rate: u32, sites: &[Site]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let patched = |site: &Site| {
+        if site.at.checked_add(8).is_none_or(|end| end > size) {
+            return false;
+        }
+        let code = replacement(site.kind, 0);
+        // SAFETY: inside the mapped image (checked).
+        let there = unsafe { std::slice::from_raw_parts((base + site.at) as *const u8, code.len()) };
+        there[0] == code[0] && there[5..] == code[5..]
+    };
+    if !sites.iter().all(patched) || FRAME_US + 4 > size || MIN_STEP + 4 > size {
+        return false;
+    }
+    for site in sites {
+        let code = replacement(site.kind, rate);
+        let value = u32::from_le_bytes([code[1], code[2], code[3], code[4]]);
+        let at = (base + site.at + 1) as *mut u32;
+        let mut old = 0;
+        // SAFETY: the operand of an instruction of the image, within a cache
+        // line, so written at once for whoever runs it.
+        unsafe {
+            if VirtualProtect(at.cast(), 4, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                return false;
+            }
+            at.write_unaligned(value);
+            VirtualProtect(at.cast(), 4, old, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), at.cast(), 4);
+        }
+    }
+    // SAFETY: the title's data, inside the mapped image (checked); numbers
+    // its threads read whole.
+    unsafe {
+        let frame_us = (base + FRAME_US) as *mut u32;
+        // (Nothing there yet: the title makes it of the reads above.)
+        if frame_us.read_volatile() != 0 {
+            frame_us.write_volatile(title_frame_us(rate));
+            let step = 1.0 / (if rate == 0 { 1000 } else { rate }) as f32;
+            ((base + MIN_STEP) as *mut f32).write_volatile(step);
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_rate_changed_while_running() {
+        // An image of the parts that count: the sites and the two numbers.
+        let size = FRAME_US + 4;
+        let mut image = vec![0u32; size / 4 + 1];
+        let base = image.as_mut_ptr() as usize;
+        // SAFETY: the vector's bytes.
+        unsafe {
+            for site in &SITES {
+                std::ptr::copy_nonoverlapping(site.bytes.as_ptr(), (base + site.at) as *mut u8, site.bytes.len());
+                // (The operand within a cache line.)
+                assert_eq!((site.at + 1) / 64, (site.at + 4) / 64);
+            }
+            assert!(!set_rate(base, size, 60, &SITES), "not patched at load: left alone");
+            let done = apply(base, size, 30, &SITES);
+            assert!(done.iter().all(|d| *d == Patched::Done));
+            ((base + FRAME_US) as *mut u32).write(33333);
+            assert!(set_rate(base, size, 60, &SITES));
+            assert_eq!(((base + FRAME_US) as *const u32).read(), 16666);
+            assert_eq!(((base + MIN_STEP) as *const f32).read(), 1.0 / 60.0);
+            for site in &SITES {
+                let code = replacement(site.kind, 60);
+                assert_eq!(std::slice::from_raw_parts((base + site.at) as *const u8, code.len()), &code[..]);
+            }
+            assert!(set_rate(base, size, 0, &SITES));
+            assert_eq!(((base + MIN_STEP) as *const f32).read(), 0.001);
+        }
+    }
 
     #[test]
     fn intervals_and_rates() {

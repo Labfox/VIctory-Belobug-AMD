@@ -82,10 +82,21 @@ impl Fields {
     }
 }
 
-/// Maps a console address mode (`1..=5`) to host D3D12, falling back to `CLAMP`.
+/// Maps a console address mode to host D3D12. 1 to 5 are the host's own.
+/// The gen9 header adds three border variants (`d3d12_xs.h`,
+/// `D3D12_TEXTURE_ADDRESS_MODE`): 6 half border, 7 mirror once then border,
+/// 8 mirror once then half border. The host has none of them; each becomes
+/// its nearest as the shader translator decodes the same hardware modes in
+/// immediate samplers (`victory_shader`'s `StaticSampler::from_words`):
+/// half border clamps, the mirror-once ones mirror once. Anything else
+/// clamps.
 fn address_mode(mode: u32) -> D3D12_TEXTURE_ADDRESS_MODE {
+    const MIRROR_ONCE_BORDER: u32 = 7;
+    const MIRROR_ONCE_HALF_BORDER: u32 = 8;
     match mode {
         1..=5 => D3D12_TEXTURE_ADDRESS_MODE(mode as i32),
+        MIRROR_ONCE_BORDER | MIRROR_ONCE_HALF_BORDER => D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
+        // Half border (6) among them.
         _ => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
     }
 }
@@ -225,5 +236,24 @@ mod tests {
             ]
         );
         assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
+    }
+
+    /// The console's own border modes (6 to 8) become what immediate
+    /// samplers of the same hardware modes become; unknown ones clamp.
+    #[test]
+    fn console_border_modes_take_their_nearest() {
+        let mut w = [0u32; 27];
+        w[6..9].copy_from_slice(&[7, 8, 9]);
+        let d = console(&w);
+        assert_eq!(
+            [d.AddressU, d.AddressV, d.AddressW],
+            [
+                D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
+                D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
+                D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            ]
+        );
+        w[6] = 6;
+        assert_eq!(console(&w).AddressU, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
     }
 }

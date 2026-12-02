@@ -31,5 +31,33 @@ pub fn init(default_level: &str) {
                 .with_target(true)
                 .with_writer(std::io::stderr),
         )
+        .with(log_file().map(|file| {
+            tracing_subscriber::fmt::layer()
+                .with_target(true)
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(file))
+        }))
         .try_init();
+}
+
+/// `VICTORY_LOG_FILE=<path>`: the same lines also go to that file (created
+/// or truncated), so a run's numbers can be read afterwards. Logs carry game
+/// data, so the path must be outside the repository (`policy`); a refused or
+/// unopenable path is reported on stderr and the run goes on without it.
+fn log_file() -> Option<std::fs::File> {
+    let path = std::path::PathBuf::from(std::env::var_os("VICTORY_LOG_FILE")?);
+    if let Err(e) = crate::policy::ensure_outside_repo(&path) {
+        eprintln!("VIctory: VICTORY_LOG_FILE refused: {e}");
+        return None;
+    }
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    // Emptied, then written at its end: `last_words` appends to it through a
+    // handle of its own, and a handle that writes at its own position would
+    // write over those lines.
+    std::fs::File::create(&path)
+        .and_then(|_| std::fs::OpenOptions::new().append(true).open(&path))
+        .map_err(|e| eprintln!("VIctory: VICTORY_LOG_FILE {}: {e}", path.display()))
+        .ok()
 }

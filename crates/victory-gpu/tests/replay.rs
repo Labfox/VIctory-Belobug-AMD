@@ -735,7 +735,31 @@ impl Scene {
             let (one, other) = (placed(), placed());
             let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
             let card = |size| committed(device, In::Card, &buffer_desc(size, uav), COMMON).0;
-            let (sum, arguments, scratch, budget) = (card(1024), card(4096), card(4096), card(256));
+            let (arguments, scratch, budget) = (card(4096), card(4096), card(256));
+            // Made not resident, and then resident, as the host layer makes
+            // its memory (`VICTORY_WAIT_RESIDENT`): a replay that made it as
+            // recorded never had it resident, and its first copy into it
+            // was a page fault.
+            let sum = {
+                let mut made: Option<ID3D12Resource> = None;
+                let heap = D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                };
+                device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT,
+                        &buffer_desc(1024, uav),
+                        COMMON,
+                        None,
+                        &mut made,
+                    )
+                    .unwrap();
+                let made = made.unwrap();
+                device.MakeResident(&[Some(made.cast::<ID3D12Pageable>().unwrap())]).unwrap();
+                made
+            };
             let shared = committed(device, In::Shared, &buffer_desc(70_000, uav), COMMON);
             let constants = committed(
                 device,
@@ -1391,9 +1415,26 @@ impl Scene {
             let table = self.views.GetGPUDescriptorHandleForHeapStart().ptr + 7 * self.step as u64;
             l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: table });
             l.SetComputeRootUnorderedAccessView(2, self.sum.GetGPUVirtualAddress());
-            for _ in 0..3 {
+            for i in 0..3 {
                 l.Dispatch(2, 2, 1);
-                l.ResourceBarrier(&[uav_barrier()]);
+                // The second wait is an enhanced global barrier, as the host
+                // layer makes them: recorded, and replayed.
+                match l.cast::<ID3D12GraphicsCommandList7>() {
+                    Ok(l7) if i == 1 => {
+                        let all = [D3D12_GLOBAL_BARRIER {
+                            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        }];
+                        l7.Barrier(&[D3D12_BARRIER_GROUP {
+                            Type: D3D12_BARRIER_TYPE_GLOBAL,
+                            NumBarriers: 1,
+                            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: all.as_ptr() },
+                        }]);
+                    }
+                    _ => l.ResourceBarrier(&[uav_barrier()]),
+                }
             }
             // The card writes memory the CPU sees.
             l.ResourceBarrier(&[
@@ -1810,6 +1851,11 @@ fn a_frame_is_recorded_and_replayed() {
         ..plain.clone()
     };
     check(&mut player, &one, &expected, "one submission");
+    let quiet = Options {
+        join_quiet: true,
+        ..plain.clone()
+    };
+    check(&mut player, &quiet, &expected, "submissions with nothing of the CPU between them joined");
     let hash = Options {
         skip_hash_passes: true,
         ..plain.clone()

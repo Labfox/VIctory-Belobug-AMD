@@ -42,6 +42,8 @@ const _: () = assert!(size_of::<ResourceDesc>() == 0x38);
 
 const SWIZZLED: u32 = 0x100;
 const ROW_MAJOR: u32 = 1;
+/// How a title marks a reserved (tiled) resource.
+const UNDEFINED_64KB: u32 = 2;
 const ALLOW_RENDER_TARGET: u32 = 1;
 const ALLOW_DEPTH_STENCIL: u32 = 2;
 const TEXTURE_1D: u32 = 2;
@@ -58,6 +60,9 @@ const TEXTURE_3D: u32 = 4;
 fn suggested(desc: &ResourceDesc) -> Swizzle {
     if desc.dimension == TEXTURE_1D {
         Swizzle::LINEAR
+    } else if desc.layout == UNDEFINED_64KB {
+        // A reserved (tiled) resource: 64 KiB display by default.
+        Swizzle::SW_64KB_D
     } else if desc.flags & ALLOW_DEPTH_STENCIL != 0 {
         Swizzle::SW_64KB_Z_X
     } else if desc.flags & ALLOW_RENDER_TARGET != 0 {
@@ -144,8 +149,8 @@ fn texture(desc: &ResourceDesc) -> Option<Texture> {
     let swizzle = match desc.layout {
         0 => suggested(desc),
         ROW_MAJOR => Swizzle::LINEAR,
-        l if l & !0xff == SWIZZLED => Swizzle(l & 0xff),
-        _ => return None,
+        UNDEFINED_64KB => Swizzle::SW_64KB_D,
+        l => Swizzle(victory_formats::texture::layout_mode(l)?),
     };
     let texture = Texture::new(&TextureDesc {
         dimension,
@@ -569,32 +574,66 @@ extern "system" fn element_offset(
     }
 }
 
-/// Slots the title does not call: size, alignment, offsets, coordinates,
-/// view descriptor, tiled-resource query.
+/// Slots the title does not call: texel coordinates, view descriptor,
+/// swizzle pattern.
 extern "system" fn unused(this: This) -> HRESULT {
     tracing::warn!(desc = ?computer(this).desc, "unimplemented texture computer method");
     E_NOTIMPL
 }
 
+/// Slot 0x18: the texture's size in bytes (a 64-bit answer, so not
+/// [`unused`]'s HRESULT).
+extern "system" fn size(this: This) -> u64 {
+    computer(this).texture.size
+}
+
+/// Slot 0x20: the alignment of the texture's base.
+extern "system" fn alignment(this: This) -> u64 {
+    computer(this).texture.alignment
+}
+
+/// Slot 0x28 `(plane, mip)`: where a mip of the first slice starts, from
+/// the texture's start (the layout's mip offset plus its plane's); 0 for
+/// one there is not.
+extern "system" fn mip_offset(this: This, plane: u32, mip: u32) -> u64 {
+    let c = computer(this);
+    let Some(p) = c.texture.planes.get(plane as usize) else {
+        return 0;
+    };
+    if mip as usize >= p.layout.mips.len() {
+        return 0;
+    }
+    p.offset + mip_out(&c.desc, &p.layout, mip as usize).offset
+}
+
+/// Slot 0x60: whether the texture is a reserved (tiled) one, which a title
+/// says with the 64 KiB undefined layout.
+extern "system" fn is_tiled(this: This) -> bool {
+    computer(this).desc.layout == UNDEFINED_64KB
+}
+
+/// Fourteen slots, as the GDK's gen9 header has them (the last, 0x68, the
+/// swizzle pattern), so that none jumps past the table.
 #[repr(C)]
-struct Vtable([*const (); 13]);
+struct Vtable([*const (); 14]);
 // SAFETY: function addresses only.
 unsafe impl Sync for Vtable {}
 
 static VTABLE: Vtable = Vtable([
-    add_ref as *const (),   // 0x00
-    release as *const (),   // 0x08
-    layout as *const (),    // 0x10
-    unused as *const (),    // 0x18 size
-    unused as *const (),    // 0x20 alignment
-    unused as *const (),    // 0x28 mip offset
+    add_ref as *const (),        // 0x00
+    release as *const (),        // 0x08
+    layout as *const (),         // 0x10
+    size as *const (),           // 0x18
+    alignment as *const (),      // 0x20
+    mip_offset as *const (),     // 0x28
     element_offset as *const (), // 0x30
-    unused as *const (),    // 0x38 element coordinate
-    copy_into as *const (), // 0x40
-    copy_from as *const (), // 0x48
-    tiling as *const (),    // 0x50
-    unused as *const (),    // 0x58 view descriptor
-    unused as *const (),    // 0x60 tiled resource?
+    unused as *const (),         // 0x38 element coordinate
+    copy_into as *const (),      // 0x40
+    copy_from as *const (),      // 0x48
+    tiling as *const (),         // 0x50
+    unused as *const (),         // 0x58 view descriptor
+    is_tiled as *const (),       // 0x60
+    unused as *const (),         // 0x68 swizzle pattern
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -688,6 +727,19 @@ mod tests {
         assert_eq!((p.standard_mips, p.tail_mips, p.element_bytes), (1, 8, 16));
         assert_eq!((p.mips[0].offset, p.mips[0].pitch_bytes), (65536, 1024));
         assert_eq!((p.mips[1].offset, p.mips[1].in_tail), (32768, 1));
+        // The same answers through the 64-bit slots, and not tiled.
+        type Bytes = extern "system" fn(This) -> u64;
+        let (size, alignment): (Bytes, Bytes) = (slot(c, 3), slot(c, 4));
+        assert_eq!((size(c), alignment(c)), (131072, 65536));
+        let mip_offset: extern "system" fn(This, u32, u32) -> u64 = slot(c, 5);
+        assert_eq!(
+            (mip_offset(c, 0, 0), mip_offset(c, 0, 1), mip_offset(c, 1, 0)),
+            (65536, 32768, 0)
+        );
+        assert!(!slot::<extern "system" fn(This) -> bool>(c, 12)(c));
+        let tiled = create(&desc(256, 256, 1, 28, UNDEFINED_64KB));
+        assert!(slot::<extern "system" fn(This) -> bool>(tiled, 12)(tiled));
+        slot::<extern "system" fn(This) -> u32>(tiled, 1)(tiled);
 
         type Into = extern "system" fn(This, *mut u8, u32, u32, *const u8, u32, u32) -> HRESULT;
         type From =

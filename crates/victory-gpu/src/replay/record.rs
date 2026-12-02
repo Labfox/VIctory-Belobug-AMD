@@ -1180,6 +1180,7 @@ fn list_table(t: &mut [usize; hook::SLOTS]) {
         t,
         ID3D12GraphicsCommandList6_Vtbl.DispatchMesh = dispatch_mesh
     );
+    set!(t, ID3D12GraphicsCommandList7_Vtbl.Barrier = enhanced_barrier);
     let _ = list_rest(t);
 }
 
@@ -1208,7 +1209,6 @@ fn list_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)] {
         ID3D12GraphicsCommandList4_Vtbl.DispatchRays,
         ID3D12GraphicsCommandList5_Vtbl.RSSetShadingRate,
         ID3D12GraphicsCommandList5_Vtbl.RSSetShadingRateImage,
-        ID3D12GraphicsCommandList7_Vtbl.Barrier,
         ID3D12GraphicsCommandList8_Vtbl.OMSetFrontAndBackStencilRef,
         ID3D12GraphicsCommandList9_Vtbl.RSSetDepthBias,
         ID3D12GraphicsCommandList9_Vtbl.IASetIndexBufferStripCutValue,
@@ -2314,6 +2314,69 @@ unsafe extern "system" fn barrier(this: Ptr, n: u32, all: *const D3D12_RESOURCE_
                 .collect();
             Cmd::Barriers { all }
         });
+    }
+}
+
+/// An enhanced `Barrier` call: the host layer makes global ones (a wait for
+/// all work, and the precise barriers of `VICTORY_PRECISE_BARRIERS`).
+unsafe extern "system" fn enhanced_barrier(this: Ptr, n: u32, groups: *const D3D12_BARRIER_GROUP) {
+    // SAFETY: as above; a group's type says which of its parts holds, and
+    // each part has its count.
+    unsafe {
+        own!(this, ID3D12GraphicsCommandList7_Vtbl.Barrier)(this, n, groups);
+        let read = |r: &Recorder| {
+            let (mut globals, mut buffers, mut textures) = (Vec::new(), Vec::new(), Vec::new());
+            for g in std::slice::from_raw_parts(groups, n as usize) {
+                let count = g.NumBarriers as usize;
+                match g.Type {
+                    D3D12_BARRIER_TYPE_GLOBAL => {
+                        for b in std::slice::from_raw_parts(g.Anonymous.pGlobalBarriers, count) {
+                            globals.push([
+                                b.SyncBefore.0 as u32,
+                                b.SyncAfter.0 as u32,
+                                b.AccessBefore.0 as u32,
+                                b.AccessAfter.0 as u32,
+                            ]);
+                        }
+                    }
+                    D3D12_BARRIER_TYPE_BUFFER => {
+                        for b in std::slice::from_raw_parts(g.Anonymous.pBufferBarriers, count) {
+                            buffers.push(wire::BufferBarrier {
+                                sync: [b.SyncBefore.0 as u32, b.SyncAfter.0 as u32],
+                                access: [b.AccessBefore.0 as u32, b.AccessAfter.0 as u32],
+                                res: r.resource(std::mem::transmute_copy::<_, Ptr>(&b.pResource)),
+                                offset: b.Offset,
+                                size: b.Size,
+                            });
+                        }
+                    }
+                    _ => {
+                        for b in std::slice::from_raw_parts(g.Anonymous.pTextureBarriers, count) {
+                            let s = &b.Subresources;
+                            textures.push(wire::TextureBarrier {
+                                sync: [b.SyncBefore.0 as u32, b.SyncAfter.0 as u32],
+                                access: [b.AccessBefore.0 as u32, b.AccessAfter.0 as u32],
+                                layout: [b.LayoutBefore.0 as u32, b.LayoutAfter.0 as u32],
+                                res: r.resource(std::mem::transmute_copy::<_, Ptr>(&b.pResource)),
+                                subs: [
+                                    s.IndexOrFirstMipLevel,
+                                    s.NumMipLevels,
+                                    s.FirstArraySlice,
+                                    s.NumArraySlices,
+                                    s.FirstPlane,
+                                    s.NumPlanes,
+                                ],
+                                flags: b.Flags.0 as u32,
+                            });
+                        }
+                    }
+                }
+            }
+            Cmd::Enhanced { globals, buffers, textures }
+        };
+        // (Layouts of textures are not states the replay follows: such a
+        // call is replayed as recorded.)
+        note(this, read);
     }
 }
 

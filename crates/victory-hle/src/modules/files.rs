@@ -535,13 +535,34 @@ pub extern "system" fn ReadFile(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
+    super::xmem::before_kernel_write(buffer as usize, len as usize);
+    before_overlapped(overlapped);
     let writing = victory_gpu::kernel_writing(buffer as usize, len as usize);
-    let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
-        file, buffer, len, read, overlapped,
-    );
+    let host_read = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32);
+    let mut done = host_read(file, buffer, len, read, overlapped);
     // The call's error is the title's to ask for.
     // SAFETY: plain calls.
-    let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    let mut error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    // The kernel found a streamed page of it not there after all: through a
+    // buffer of ours, put there by the processor, which a page not there faults
+    // and so gets.
+    if done == 0 && no_access(error) && overlapped.is_null() && super::xmem::streamed(buffer as usize, len as usize) {
+        refused("ReadFile", buffer as usize, len as usize, error);
+        let mut beside = vec![0u8; len as usize];
+        let mut n = 0u32;
+        done = host_read(file, beside.as_mut_ptr(), len, &mut n, overlapped);
+        // SAFETY: a plain call; the title's buffer holds `len` bytes, `n` at
+        // most are put there.
+        unsafe {
+            error = windows_sys::Win32::Foundation::GetLastError();
+            if done != 0 {
+                std::ptr::copy_nonoverlapping(beside.as_ptr(), buffer, n.min(len) as usize);
+                if !read.is_null() {
+                    read.write(n);
+                }
+            }
+        }
+    }
     // shortcut: a read that goes on after the call (overlapped) is written
     // into pages the kernel has locked by now: it lands all the same, but a
     // refresh that guards its blocks before it does will not see it.
@@ -562,14 +583,228 @@ pub extern "system" fn ReadFile(
     done
 }
 
+/// Whether a file call's error says the kernel could not read or write the
+/// memory it was given.
+fn no_access(error: u32) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_USER_BUFFER, ERROR_NOACCESS};
+    matches!(error, ERROR_NOACCESS | ERROR_INVALID_USER_BUFFER)
+}
+
+/// The kernel writes an asynchronous call's `OVERLAPPED` (its first 32 bytes)
+/// when the call is done.
+fn before_overlapped(overlapped: *mut c_void) {
+    if !overlapped.is_null() {
+        super::xmem::before_kernel_write(overlapped as usize, 32);
+    }
+}
+
+/// A file call of the title's the kernel refused for the memory it was given,
+/// or that failed with memory the table of streamed pages shows: always said,
+/// with where it came from (the first of the calls above ours that is the
+/// title's code).
+fn refused(what: &'static str, buffer: usize, len: usize, error: u32) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 256 && !n.is_power_of_two() {
+        return;
+    }
+    let mut frames = [std::ptr::null_mut::<c_void>(); 24];
+    // SAFETY: room for as many frames as said.
+    let got = unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    let image = crate::runtime::main_image().unwrap_or(usize::MAX);
+    let caller = frames[..got as usize].iter().map(|&at| at as usize).find(|&at| at >= image && at - image < 1 << 30);
+    tracing::warn!(
+        n,
+        buffer = format_args!("{buffer:#x}"),
+        len,
+        error,
+        streamed = super::xmem::streamed(buffer, len),
+        by = caller.map(|at| format!("title+{:#x}", at - image)),
+        "{what}: the kernel could not use the title's memory"
+    );
+}
+
+// Kernel reads of title memory: of the pages it streams in, one the table of
+// streamed pages shows and nothing maps (`xmem::soft`) does not fault for the
+// kernel as it does for the processor, it fails the call. They are mapped
+// first. (The title writes its saves with these.)
+
+pub extern "system" fn WriteFile(
+    file: *mut c_void,
+    buffer: *const u8,
+    len: u32,
+    written: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    #[cfg(test)]
+    let map = !UNMAPPED.get();
+    #[cfg(not(test))]
+    let map = true;
+    if map {
+        super::xmem::before_kernel_read(buffer as usize, len as usize);
+    }
+    before_overlapped(overlapped);
+    let host_write = host!("kernel32.dll", "WriteFile": extern "system" fn(*mut c_void, *const u8, u32, *mut u32, *mut c_void) -> i32);
+    let mut done = host_write(file, buffer, len, written, overlapped);
+    // SAFETY: plain calls (the call's error is the title's to ask for).
+    let mut error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+    if done == 0 && error != windows_sys::Win32::Foundation::ERROR_IO_PENDING {
+        let streamed = super::xmem::streamed(buffer as usize, len as usize);
+        if streamed || no_access(error) {
+            refused("WriteFile", buffer as usize, len as usize, error);
+        }
+        // Through a buffer of ours, filled by the processor, which a page not
+        // there faults and so gets. (An asynchronous call would need it until
+        // it is done: those are said, and left failed.)
+        if streamed && no_access(error) && overlapped.is_null() {
+            let mut beside = vec![0u8; len as usize];
+            // SAFETY: the title says its buffer holds `len` bytes; a plain call.
+            unsafe {
+                std::ptr::copy_nonoverlapping(buffer, beside.as_mut_ptr(), len as usize);
+                done = host_write(file, beside.as_ptr(), len, written, overlapped);
+                error = windows_sys::Win32::Foundation::GetLastError();
+            }
+            tracing::warn!(len, done, error, "WriteFile: written through a buffer of ours instead");
+        }
+    }
+    // SAFETY: as above.
+    unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
+    done
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`WriteFile`] does not map the pages first, as if they went after.
+    static UNMAPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// As [`WriteFile`]; the title's images do not import it (nor the four after
+/// it), but may ask for it by name.
+pub extern "system" fn WriteFileEx(
+    file: *mut c_void,
+    buffer: *const u8,
+    len: u32,
+    overlapped: *mut c_void,
+    done: *const c_void,
+) -> i32 {
+    super::xmem::before_kernel_read(buffer as usize, len as usize);
+    before_overlapped(overlapped);
+    host!("kernel32.dll", "WriteFileEx": extern "system" fn(*mut c_void, *const u8, u32, *mut c_void, *const c_void) -> i32)(
+        file, buffer, len, overlapped, done,
+    )
+}
+
+pub extern "system" fn ReadFileEx(
+    file: *mut c_void,
+    buffer: *mut u8,
+    len: u32,
+    overlapped: *mut c_void,
+    done: *const c_void,
+) -> i32 {
+    super::xmem::before_kernel_write(buffer as usize, len as usize);
+    before_overlapped(overlapped);
+    let _writing = victory_gpu::kernel_writing(buffer as usize, len as usize);
+    host!("kernel32.dll", "ReadFileEx": extern "system" fn(*mut c_void, *mut u8, u32, *mut c_void, *const c_void) -> i32)(
+        file, buffer, len, overlapped, done,
+    )
+}
+
+/// The pages a scattered or gathered call names: one address for each 4 KiB.
+fn segments(list: *const u64, len: u32) -> Vec<usize> {
+    if list.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the title passes an address for each page of `len` bytes.
+    (0..(len as usize).div_ceil(4096)).map(|i| unsafe { list.add(i).read_unaligned() } as usize).collect()
+}
+
+pub extern "system" fn WriteFileGather(
+    file: *mut c_void,
+    list: *const u64,
+    len: u32,
+    reserved: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    for page in segments(list, len) {
+        super::xmem::before_kernel_read(page, 4096);
+    }
+    super::xmem::before_kernel_read(list as usize, (len as usize).div_ceil(4096) * 8);
+    before_overlapped(overlapped);
+    host!("kernel32.dll", "WriteFileGather": extern "system" fn(*mut c_void, *const u64, u32, *mut u32, *mut c_void) -> i32)(
+        file, list, len, reserved, overlapped,
+    )
+}
+
+pub extern "system" fn ReadFileScatter(
+    file: *mut c_void,
+    list: *const u64,
+    len: u32,
+    reserved: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    let pages = segments(list, len);
+    for &page in &pages {
+        super::xmem::before_kernel_write(page, 4096);
+    }
+    super::xmem::before_kernel_read(list as usize, (len as usize).div_ceil(4096) * 8);
+    before_overlapped(overlapped);
+    let _writing: Vec<_> = pages.iter().map(|&page| victory_gpu::kernel_writing(page, 4096)).collect();
+    host!("kernel32.dll", "ReadFileScatter": extern "system" fn(*mut c_void, *const u64, u32, *mut u32, *mut c_void) -> i32)(
+        file, list, len, reserved, overlapped,
+    )
+}
+
+pub extern "system" fn DeviceIoControl(
+    device: *mut c_void,
+    code: u32,
+    input: *const u8,
+    input_len: u32,
+    output: *mut u8,
+    output_len: u32,
+    returned: *mut u32,
+    overlapped: *mut c_void,
+) -> i32 {
+    super::xmem::before_kernel_read(input as usize, input_len as usize);
+    super::xmem::before_kernel_write(output as usize, output_len as usize);
+    before_overlapped(overlapped);
+    let _writing = victory_gpu::kernel_writing(output as usize, output_len as usize);
+    host!("kernel32.dll", "DeviceIoControl": extern "system" fn(*mut c_void, u32, *const u8, u32, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
+        device, code, input, input_len, output, output_len, returned, overlapped,
+    )
+}
+
+/// The host CRT hands the kernel large pieces of the caller's buffer as they
+/// are: mapped first, as for [`WriteFile`].
+pub extern "C" fn fwrite(buffer: *const u8, size: usize, count: usize, stream: File) -> usize {
+    let len = size.saturating_mul(count);
+    super::xmem::before_kernel_read(buffer as usize, len);
+    let n = host!("ucrtbase.dll", "fwrite": extern "C" fn(*const u8, usize, usize, File) -> usize)(buffer, size, count, stream);
+    if n != count && size != 0 && super::xmem::streamed(buffer as usize, len) {
+        refused("fwrite", buffer as usize, len, n as u32);
+    }
+    n
+}
+
+/// A buffer of the title's that the host CRT has the kernel fill and write out:
+/// mapped now, and said if it is streamed memory (it may be changed later, and
+/// nothing maps it then).
+pub extern "C" fn setvbuf(stream: File, buffer: *mut c_char, mode: i32, size: usize) -> i32 {
+    if !buffer.is_null() && super::xmem::streamed(buffer as usize, size) {
+        refused("setvbuf", buffer as usize, size, 0);
+        super::xmem::before_kernel_write(buffer as usize, size);
+    }
+    host!("ucrtbase.dll", "setvbuf": extern "C" fn(File, *mut c_char, i32, usize) -> i32)(stream, buffer, mode, size)
+}
+
 /// The host CRT reads large requests straight into the caller's buffer
 /// through the kernel, whose write fails on a guarded block instead of
-/// faulting into the guard. So the bytes are read beside, a chunk at a time
-/// (a caller may ask for far more than the file holds), and copied in from
-/// user mode, where a guarded block faults into the guard like the title's
-/// own writes. Returns the items read, as the CRT does; the bytes of a
-/// partial last item are copied too, as the CRT leaves them.
+/// faulting into the guard: opened first, and not guarded again before the
+/// call is done, as for [`ReadFile`]. (A failed write would be a short read
+/// to the title, with nothing tried again.)
 pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File) -> usize {
+    super::xmem::before_kernel_write(buffer as usize, size.saturating_mul(count));
     let _writing = victory_gpu::kernel_writing(buffer as usize, size.saturating_mul(count));
     host!("ucrtbase.dll", "fread": extern "C" fn(*mut u8, usize, usize, File) -> usize)(
         buffer, size, count, stream,
@@ -722,7 +957,15 @@ pub(crate) fn module() -> HleModule {
         ],
         exports: vec![
             hle_export!(ReadFile),
+            hle_export!(ReadFileEx),
+            hle_export!(ReadFileScatter),
+            hle_export!(WriteFile),
+            hle_export!(WriteFileEx),
+            hle_export!(WriteFileGather),
+            hle_export!(DeviceIoControl),
             hle_export!(fread),
+            hle_export!(fwrite),
+            hle_export!(setvbuf),
             hle_export!(CreateFileW),
             hle_export!(CreateFileA),
             hle_export!(CreateFile2),
@@ -765,11 +1008,20 @@ pub(crate) fn module() -> HleModule {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
+    }
+
+    /// [`WriteFile`] on this thread maps nothing first.
+    pub(crate) fn unmapped(on: bool) {
+        UNMAPPED.set(on);
+    }
+
+    pub(crate) fn close(file: File) {
+        assert_eq!(host!("ucrtbase.dll", "fclose": extern "C" fn(File) -> i32)(file), 0);
     }
 
     #[test]

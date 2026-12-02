@@ -71,6 +71,11 @@ struct Tally {
     ms_emitted: usize,
     ms_validated: usize,
     ms_pipelines: usize,
+    /// The same for geometry programs.
+    gs_programs: usize,
+    gs_emitted: usize,
+    gs_validated: usize,
+    gs_pipelines: usize,
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
@@ -132,6 +137,10 @@ impl Tally {
         self.ms_emitted += other.ms_emitted;
         self.ms_validated += other.ms_validated;
         self.ms_pipelines += other.ms_pipelines;
+        self.gs_programs += other.gs_programs;
+        self.gs_emitted += other.gs_emitted;
+        self.gs_validated += other.gs_validated;
+        self.gs_pipelines += other.gs_pipelines;
         for (k, n) in other.exports {
             *self.exports.entry(k).or_default() += n;
         }
@@ -386,6 +395,10 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    println!(
+        "             {} emitted of {} geometry programs; {} validated, {} pipelines",
+        t.gs_emitted, t.gs_programs, t.gs_validated, t.gs_pipelines
+    );
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);
@@ -418,17 +431,36 @@ pub fn run(
 }
 
 /// Every shader found into the cache runs translate from.
-pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf>) -> Result<()> {
+pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf>, progress: bool) -> Result<()> {
+    use std::io::Write as _;
     let cfg = victory_core::Config::load()?;
-    victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    let shaders_dir = cfg.cache_subdir("shaders")?;
+    victory_hle::modules::d3d12x::use_shader_cache(shaders_dir.clone());
     let paths = crate::default_paths(paths)?;
     let threads = worker_threads(jobs);
     let started = std::time::Instant::now();
+    let files_total = if progress {
+        let mut total = 0usize;
+        for root in &paths {
+            for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
+                if entry.file_type().is_file() && entry.metadata().map_or(false, |m| m.len() <= MAX_FILE) {
+                    total += 1;
+                }
+            }
+        }
+        println!("PROGRESS shaders 0 {total} 0 0");
+        let _ = std::io::stdout().flush();
+        total
+    } else {
+        0
+    };
     let seen = Mutex::new(HashSet::new());
     let done = AtomicUsize::new(0);
+    let last_emit_ms = AtomicUsize::new(0);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
     let lines = Mutex::new(Vec::<String>::new());
     let mut scan = FileScan::new(MAX_FILE, false);
+    let mut files_done = 0usize;
     for root in &paths {
         for (path, data) in scan.files(root) {
             let jobs = sources(&data);
@@ -448,11 +480,26 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
                                     if n.is_multiple_of(1000) {
                                         println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
                                     }
+                                    if progress {
+                                        let ms = started.elapsed().as_millis() as usize;
+                                        let prev = last_emit_ms.load(Ordering::Relaxed);
+                                        if ms.saturating_sub(prev) >= 150
+                                            && last_emit_ms
+                                                .compare_exchange(prev, ms, Ordering::Relaxed, Ordering::Relaxed)
+                                                .is_ok()
+                                        {
+                                            println!(
+                                                "PROGRESS shaders {files_done} {files_total} {n} {}",
+                                                ms / 1000
+                                            );
+                                            let _ = std::io::stdout().flush();
+                                        }
+                                    }
                                 }
                                 Err(why) => {
                                     let hex = hash.to_hex()[..16].to_owned();
                                     if list.is_some() {
-                                        let line = format!("{hex}	{}{}	{why}", path.display(), job.label());
+                                        let line = format!("{hex}\t{}{}\t{why}", path.display(), job.label());
                                         lock(&lines).push(line);
                                     }
                                     let mut failed = lock(&failed);
@@ -463,19 +510,43 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, list: Option<PathBuf
                     });
                 }
             });
+            files_done += 1;
+            if progress {
+                let ms = started.elapsed().as_millis() as usize;
+                let prev = last_emit_ms.load(Ordering::Relaxed);
+                if ms.saturating_sub(prev) >= 120 || files_done == files_total {
+                    last_emit_ms.store(ms, Ordering::Relaxed);
+                    println!(
+                        "PROGRESS shaders {files_done} {files_total} {} {}",
+                        done.load(Ordering::Relaxed),
+                        ms / 1000
+                    );
+                    let _ = std::io::stdout().flush();
+                }
+            }
         }
+    }
+    let total_done = done.load(Ordering::Relaxed);
+    if total_done > 0 {
+        let key = victory_hle::modules::d3d12x::translation_key();
+        if !key.is_empty() {
+            let _ = std::fs::write(shaders_dir.join("last-build.txt"), format!("{key} {total_done}\n"));
+        }
+    }
+    if progress {
+        let elapsed = started.elapsed().as_secs();
+        println!("PROGRESS shaders {files_total} {files_total} {total_done} {elapsed}");
+        let _ = std::io::stdout().flush();
     }
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
     if let Some(list) = &list {
         let mut lines = lines.into_inner().unwrap_or_else(|e| e.into_inner());
         lines.sort();
-        std::fs::write(list, lines.join("
-") + "
-")?;
+        std::fs::write(list, lines.join("\n") + "\n")?;
     }
     println!(
         "{} shaders in the cache, {} do not translate, {:.0} s",
-        done.load(Ordering::Relaxed),
+        total_done,
         failed.values().map(|f| f.0).sum::<usize>(),
         started.elapsed().as_secs_f64()
     );
@@ -620,7 +691,7 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                 let graphics = matches!(p.stage, HwStage::Vs | HwStage::Ps);
                 let compute = p.stage == HwStage::Cs;
                 let mut raised = None;
-                if graphics || compute || p.stage == HwStage::Ms {
+                if graphics || compute || matches!(p.stage, HwStage::Ms | HwStage::Gs) {
                     t.io_programs += usize::from(graphics);
                     match io::raise(&program, &p) {
                         Ok(r) => {
@@ -781,6 +852,7 @@ fn check(
                     .map_err(|e| format!("pull vertex shader: {e}"))
                     .and_then(|vs| h.pipeline(&vs, &shader).map(drop))
             }
+            HwStage::Gs => h.geometry_pipeline(&shader, stub_ps).map(drop),
             _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
         };
         match made {
@@ -850,6 +922,12 @@ fn counter(t: &mut Tally, stage: HwStage, k: usize) -> &mut usize {
             &mut t.ms_emitted,
             &mut t.ms_validated,
             &mut t.ms_pipelines,
+        ],
+        HwStage::Gs => [
+            &mut t.gs_programs,
+            &mut t.gs_emitted,
+            &mut t.gs_validated,
+            &mut t.gs_pipelines,
         ],
         _ => [
             &mut t.emit_programs,

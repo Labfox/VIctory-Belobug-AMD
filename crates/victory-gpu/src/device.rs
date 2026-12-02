@@ -349,11 +349,15 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
 /// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
 /// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
+/// object `out` names and draws with it. They make pipelines from the title's
+/// own cache of precompiled ones (0x218: `vic_CreatePrecompiledComputePso`,
+/// title+0x2480050; 0x1c8: a background job filling graphics variants, which
+/// derives them from a base through 0x1b8, not implemented either). On
+/// failure the title makes the same pipeline the ordinary way (0x1f0,
+/// `create_compute_x`; 0x2b0, `create_stream`): nothing goes undrawn, each
+/// shader costs one failed call. The first ones log the description's
+/// words (its first is the root signature; the rest are the cache's
+/// serialized pipeline data).
 /// shortcut: not implemented. Answering `S_OK` here without making the
 /// pipeline would hand the title whatever its stack held as an object.
 pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
@@ -455,13 +459,13 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
             let _ = std::fs::create_dir_all(&dir);
             let _ = std::fs::write(&path, text);
         }
-        tracing::warn!(
+        tracing::debug!(
             slot = format_args!("{:#x}", SLOT),
             calls,
             description = format_args!("{description:x?}"),
             first_points_at = format_args!("{first:x?}"),
             sections = format_args!("{sections:?}"),
-            "a pipeline creation method that is not implemented: the title goes without this pipeline"
+            "a precompiled-pipeline method that is not implemented: the title makes the pipeline the ordinary way instead"
         );
     }
     E_NOTIMPL

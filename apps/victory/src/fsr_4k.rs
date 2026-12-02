@@ -27,6 +27,13 @@ impl FsrPreset {
         }
     }
 
+    /// The profile the overlay's menu chose for the next start
+    /// (`fsr_profile`); `None` for off or nothing chosen.
+    pub(super) fn saved() -> Option<Self> {
+        let name = victory_hle::modules::fidelityfx::saved_setting("fsr_profile")?;
+        Self::from_name(&name.trim().to_ascii_lowercase())
+    }
+
     pub(super) fn from_name(name: &str) -> Option<Self> {
         match name {
             "quality" => Some(Self::Quality),

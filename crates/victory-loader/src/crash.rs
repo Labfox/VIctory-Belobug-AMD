@@ -631,6 +631,15 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         let said = title_output();
         eprint!("{said}");
         text.push_str(&said);
+        // Every thread's stack, for what the faulting one waited on (the
+        // title's watchdog crashes on purpose when another thread hangs).
+        // SAFETY: forwarded from the caller: an exception being dispatched
+        // on this thread.
+        if let Some(path) = unsafe { crate::minidump::write("crash", info) } {
+            let l = format!("  dump: {}\n", path.display());
+            eprint!("{l}");
+            text.push_str(&l);
+        }
         append_to_log(&text);
     }
     #[cfg(feature = "diagnostics")]

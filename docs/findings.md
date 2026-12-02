@@ -64,6 +64,11 @@ in that order of size:
 - **Cube reflections too blurred, wrong materials**: DXIL's `Log` is base 2, and
   normalized buffer codes were one step off.
 - **Every ray missed**: the dispatch flag that says counts are threads, not groups.
+- **Mouths stood still**: a raw buffer's size read through a table made in dynamic slots
+  was 0 (since c556472), so ped skinning took every head to have no blendshapes. Lashes,
+  brow hair and eyes are other programs' and moved, which looked like a face whose mouth
+  alone was dead. `VICTORY_TABLE_SIZES` (on); shown on a recorded cutscene frame, not yet
+  in a run.
 
 ## Measured and not worth it
 
@@ -77,13 +82,17 @@ in that order of size:
   code, the two generations differ, and a Vulkan host layer ends at the same compiler. What
   is left to gain from shader code was guessed at under 1 ms.
 - An on-screen panel of numbers (`VICTORY_PANEL`): it helps finding where a frame goes but
-  costs some, so it is off and F3 shows it.
+  costs some, so it is off and F3 shows it. It is now egui's (`VICTORY_OVERLAY`), with a
+  menu on F1 that changes some switches while playing.
 
 ## What is next
 
 1. The preparing thread: split what one submission does over two threads in a row; ask
    for the next submission while this one is sent; view the card's own buffers where fills
-   copy them now.
+   copy them now. The first half is `VICTORY_SEND_STAGE=1` (`host/send_stage.rs`; off in the code, on in play.ps1): the
+   heaps' wait, the sends and the landed lists' reset on a thread of their own. Measured
+   on 2026-11-28, standing in the city, uncapped: the submitting thread 28.0 against 30.0 ms,
+   32.1 against 30.8 fps; its figures end the "preparing per frame" line.
 2. The card: small buffers' copies in its own memory (`VICTORY_CARD_BUFFERS_MIN_KB=64`,
    after fxceless c36971b2, wins over `VICTORY_CARD_BUFFERS_MIN_MB`; not measured here
    yet), and the passes that run for nothing

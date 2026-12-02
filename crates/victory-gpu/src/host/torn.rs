@@ -64,6 +64,8 @@ impl Suspects {
         } else {
             self.0.insert(piece);
             STATS[1].fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            crate::flashrec::note(|| format!("torn copy {} piece {}", piece.0, piece.1));
         }
     }
 }

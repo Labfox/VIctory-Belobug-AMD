@@ -359,6 +359,13 @@ pub(crate) fn remade(n: usize) {
 }
 
 static REMADE: AtomicU64 = AtomicU64::new(0);
+/// Whether all of `[at, at + len)` is ported memory.
+pub(crate) fn holds(at: u64, len: u64) -> bool {
+    let Some(end) = at.checked_add(len).filter(|_| touches(at as usize, len as usize)) else {
+        return false;
+    };
+    REGIONS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r.start <= at && end <= r.end)
+}
 
 /// A fill of upload memory read `len` bytes at `src` on the CPU.
 pub(crate) fn filled(src: usize, len: usize) {
@@ -431,6 +438,7 @@ mod tests {
     /// buffer in the stretch is placed in the same region.
     #[test]
     fn warp_a_stretch_of_a_reserved_section_is_used_in_place_through_a_view_of_ours() {
+        let _one = crate::watch::one_test_at_a_time();
         let _turn = crate::indirect::tests::warp_turn();
         let Some(device) = crate::inplace::tests::warp() else { return };
         if windows::core::Interface::cast::<ID3D12Device13>(&device).is_err() {

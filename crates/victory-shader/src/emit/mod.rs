@@ -1,5 +1,6 @@
-//! DXIL emission (decision 0003, step 3): a console vertex, pixel, compute
-//! or mesh shader as a PC DXIL container (SM 6.6) that host D3D12 accepts.
+//! DXIL emission (decision 0003, step 3): a console vertex, pixel, compute,
+//! mesh or geometry shader as a PC DXIL container (SM 6.6) that host D3D12
+//! accepts.
 //! Compute shaders keep the console's thread-group size; one that depends
 //! on the lane layout (cross-lane operations) declares the console's wave
 //! size (`WaveSize`), so the host device must support it.
@@ -73,6 +74,17 @@
 //!   count as `DispatchMesh(x, 1, 1)`. Per-primitive outputs (`PSG1`) are
 //!   the console's, without `SV_PrimitiveID` and `SV_CullPrimitive` (the
 //!   console never exports them).
+//! * **Geometry programs** ([`HwStage::Gs`], `gs_6_6`; added 2026-11-27):
+//!   the GS half of the console's merged ES+GS stage (the title's 195
+//!   `GS_VoxelizeGeneric` programs). Triangles in, a triangle strip out on
+//!   stream 0, the console's maximum vertex count and signatures. Its LDS
+//!   reads of input vertices are input loads (`io::Geometry`), its LDS
+//!   writes of output vertices fill an array of its own, and each
+//!   `s_sendmsg` GS emit stores the next vertex of it as the outputs. The
+//!   pipeline's vertex shader is the vertex container's hardware-VS
+//!   program, which computes the outputs its ES program writes to LDS for
+//!   the GS; user data and descriptors as above (root constants visible to
+//!   the geometry stage).
 //! * **Rectangle lists** ([`rect_list_gs`], `gs_6_6`): the console draws a
 //!   rectangle from three vertices; the host has no such topology. A
 //!   pipeline the title makes for rectangles (topology type 19) gets a
@@ -83,11 +95,17 @@
 mod bitcode;
 mod container;
 #[cfg(all(test, windows))]
+mod cube_array_tests;
+#[cfg(all(test, windows))]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
+#[cfg(all(test, windows))]
+mod isa_tests;
+#[cfg(test)]
+mod gs_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
@@ -106,6 +124,8 @@ mod probe_tests;
 #[cfg(all(test, windows))]
 mod size_tests;
 #[cfg(all(test, windows))]
+mod typed_half_tests;
+#[cfg(all(test, windows))]
 mod valu_tests;
 #[cfg(all(test, windows))]
 mod waterfall_tests;
@@ -120,15 +140,16 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{
-    MESH_OUT_SLOT, MeshLayout, host_mesh_shaders, host_settings, set_host_mesh_shaders, set_host_max_wave, set_host_min_wave, take_mesh_form,
-    with_mesh_as_compute, with_pulled_pixel, set_host_rdna, set_thread_max_wave, set_thread_min_wave,
+    MESH_OUT_SLOT, MeshLayout, host_mesh_shaders, host_settings, legacy_mul_key, set_host_mesh_shaders, set_host_max_wave,
+    set_host_min_wave, take_mesh_form, with_mesh_as_compute, with_pulled_pixel, set_host_rdna, set_thread_max_wave,
+    set_thread_min_wave,
 };
 pub use pull::{MeshForm, PULLED_BARYCENTRICS, mesh_pull_vs, pull_vs_for_ps};
 pub use rect::{barycentric_gs, needs_barycentric_gs, rect_list_gs};
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, VIEW_ADDRESSES, VIEW_SIZES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_MESH_SPLIT, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    constants_raw, raw_views, set_raw_views, set_view_heap_limit, size_from_table, view_heap_limit,
 };
 
 /// The stack for threads that make host pipelines from translated shaders.
@@ -212,6 +233,53 @@ pub fn builder_fences() -> bool {
 pub fn builder_bounds() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
+}
+
+/// Whether the ray-tracing node test reads the second half of a 128-byte box
+/// node through the first half's copy of title memory when both lie in one
+/// 64 KiB page (all but nodes that start in a page's last 64 bytes), instead
+/// of looking at the directory and taking a copy's view again
+/// (`VICTORY_BVH_PAGE_REUSE=0`: always looked at again, as before). The
+/// same bytes either way. Part of the translation: the shader cache keys on
+/// it when it is set.
+pub fn bvh_page_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_PAGE_REUSE").is_none_or(|v| v != "0"))
+}
+
+/// The f32 denormal mode a translation declares (DXIL's `fp32-denorm-mode`
+/// on the entry), `VICTORY_F32_DENORM`: unset, none (DXIL's "any": the
+/// driver picks, as before); `ftz` flushes them, as the console does (every
+/// program the title made starts with MODE 0xC0: f32 denormals flushed on
+/// input and output, f16 and f64 ones kept, whatever the HLSL compiler's
+/// `-denorm` said: checked with its compiler, GDK 2610); `preserve` keeps
+/// them. Part of the translation: the shader cache keys on it.
+pub(crate) fn f32_denorm() -> Option<&'static str> {
+    static MODE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_F32_DENORM").ok().as_deref().map(str::trim) {
+        Some("ftz") => Some("ftz"),
+        Some("preserve") => Some("preserve"),
+        _ => None,
+    })
+}
+
+std::thread_local! {
+    static ZERO_MIP_LOADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A diagnostic: while `f` translates, every `image_load_mip` gives zeros
+/// (`victory-gpu`'s `VICTORY_ZERO_MIP_LOADS` names the programs). The
+/// title's culling programs read their depth pyramid so; zeros there (the
+/// far plane with reversed depth) say nothing is in front of anything.
+pub fn with_zero_mip_loads<T>(f: impl FnOnce() -> T) -> T {
+    ZERO_MIP_LOADS.set(true);
+    let out = f();
+    ZERO_MIP_LOADS.set(false);
+    out
+}
+
+fn zero_mip_loads() -> bool {
+    ZERO_MIP_LOADS.get()
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -400,8 +468,8 @@ pub struct UserData {
     pub dword: u32,
 }
 
-/// Translates the vertex, pixel, compute or mesh program of a console
-/// shader container.
+/// Translates the vertex, pixel, compute, mesh or geometry program of a
+/// console shader container.
 ///
 /// A program refused because the first half of an interpolation is read as
 /// data is translated once more with first halves evaluated as the pair
@@ -453,12 +521,12 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         .find(|p| {
             matches!(
                 p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
+                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms | HwStage::Gs
             )
         })
         .ok_or(ShaderError::Unsupported {
             offset: 0,
-            what: "a container without a vertex, pixel, compute or mesh program",
+            what: "a container without a vertex, pixel, compute, mesh or geometry program",
         })?;
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
@@ -789,10 +857,23 @@ fn emit_program(
         };
     }
     // (DexNom/VIctory 5f4c3df4.)
-    if native.stage == HwStage::Vs
+    if matches!(native.stage, HwStage::Vs | HwStage::Gs)
         && let Some(psv) = c.part(FourCC::PSV0)
     {
         vertex_output_interpolation(psv.data, &mut outputs)?;
+    }
+    if native.stage == HwStage::Gs {
+        geometry_state(c, native)?;
+        // A geometry shader's inputs carry the modes the vertex shader
+        // declares its outputs with (`rect.rs`).
+        for e in &mut inputs {
+            e.interp = match (e.kind, e.comp) {
+                (3, _) => 4,
+                (0 | 6 | 7, 9) => 2,
+                (0, _) => 1,
+                _ => 0,
+            };
+        }
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.
@@ -826,16 +907,26 @@ fn emit_program(
         }
         _ => 0,
     };
-    let l = lower::lower(&lower::Parts {
-        native,
-        p,
-        st,
-        io,
-        res,
-        inputs,
-        outputs,
-        prims,
-        mesh_stride,
+    // The resource kinds the console compiler noted for the descriptor loads
+    // (it notes some of them): what tells a cube array's 2D-array accesses.
+    let view_kinds = c
+        .part(FourCC::DXIL)
+        .and_then(|d| crate::native::program_notes(d.data).ok())
+        .and_then(|notes| notes.into_iter().find(|n| n.stage == native.stage))
+        .map(|n| n.descriptor_loads.iter().map(|d| (d.at, d.kind)).collect())
+        .unwrap_or_default();
+    let l = lower::with_view_kinds(view_kinds, || {
+        lower::lower(&lower::Parts {
+            native,
+            p,
+            st,
+            io,
+            res,
+            inputs,
+            outputs,
+            prims,
+            mesh_stride,
+        })
     })?;
     let wave_size = l.wave_size;
     let stage = match native.stage {
@@ -868,6 +959,47 @@ fn emit_program(
     Ok((shader, wave_size))
 }
 
+/// Refuses a geometry program whose pipeline state the host stage cannot
+/// declare as the console has it: the container's `PSV0` (geometry info:
+/// input primitive, output topology, stream mask; then the maximum vertex
+/// count) must say triangles in, triangle strips out on stream 0, and the
+/// stage data ([`crate::native::GsIo`]) the same maximum, with one
+/// invocation's output that many vertices.
+fn geometry_state(c: &Container, native: &NativeProgram) -> Result<(), ShaderError> {
+    use crate::dxbc::u32_at;
+    let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
+    let crate::native::StageIo::Gs(gs) = &native.io else {
+        return Err(unsupported("a geometry program without its stage data"));
+    };
+    let psv = c
+        .part(FourCC::PSV0)
+        .map(|p| p.data)
+        .ok_or(unsupported("a geometry program without PSV0"))?;
+    // Size, then PSVRuntimeInfo0 (24 bytes) and Info1 (stage at 24, the
+    // maximum vertex count a u16 at 26).
+    let info = u32_at(psv, 0)? as usize;
+    let at = |k: usize| u32_at(psv, 4 + k);
+    if info < 28 || psv.len() < 4 + 28 {
+        return Err(unsupported("a geometry program without its PSV0 geometry info"));
+    }
+    let (input, topology, streams) = (at(0)?, at(4)?, at(8)?);
+    let stage = psv[4 + 24];
+    let max = u32::from(u16::from_le_bytes([psv[4 + 26], psv[4 + 27]]));
+    if stage != 2 {
+        return Err(unsupported("a geometry program whose PSV0 is not a geometry stage's"));
+    }
+    if input != 3 {
+        return Err(unsupported("a geometry program of other primitives than triangles"));
+    }
+    if topology != 5 || streams != 1 {
+        return Err(unsupported("a geometry program that emits other than triangle strips on stream 0"));
+    }
+    if max == 0 || max != gs.max_vertices || gs.vertex_dwords == 0 || gs.primitive_dwords != max * gs.vertex_dwords {
+        return Err(unsupported("geometry stage data that disagrees with PSV0"));
+    }
+    Ok(())
+}
+
 /// The title's vertex output interpolation lives in PSV0. A float packed
 /// beside an integer can be explicitly constant, as can a float on its own.
 /// OSG1 supplies the physical rows and columns used to match both tables.
@@ -888,8 +1020,8 @@ fn vertex_output_interpolation(
     let info_size = size(&mut data)?;
     let info = take(&mut data, info_size)?;
     // PSVRuntimeInfo0 has no signature. PSVRuntimeInfo1 and later share
-    // these stage and signature count fields.
-    if info.len() < 36 || info[24] != 1 || info[29] == 0 {
+    // these stage and signature count fields (stage 1 vertex, 2 geometry).
+    if info.len() < 36 || !matches!(info[24], 1 | 2) || info[29] == 0 {
         return Ok(());
     }
     let resources = size(&mut data)?;
@@ -1175,6 +1307,74 @@ mod tests {
     use super::shader::Shader;
     use super::*;
     use crate::native::{ComputeIo, StageIo};
+
+    /// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` becomes the entry's
+    /// ForceEarlyDepthStencil (bit 3 of its ShaderFlags), which dxil.dll,
+    /// where there is one, accepts. `0x1450` is the title's `PS_AlphaPrepass`
+    /// (tests first, kills, runs even if it colours nothing), `0x50` one that
+    /// kills and tests as the hardware likes.
+    #[test]
+    fn tests_before_the_program_are_declared() {
+        let el = |name: &str, kind| SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: if kind == 16 { 4 } else { 1 },
+            usage: 15,
+            half: false,
+        };
+        let io = |db_shader_control| StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control,
+            patches: vec![],
+        };
+        let target = [el("SV_Target", 16)];
+        for (control, want) in [(0x1450, true), (0x1010, true), (0x50, false), (0x10, false), (0x200, false), (0x70, false)] {
+            assert_eq!(super::lower::tests_before(&io(control), &target), want, "{control:#x}");
+        }
+        // What the test is of comes out of the program.
+        for kind in 17..=20 {
+            assert!(!super::lower::tests_before(&io(0x1050), &[el("SV_Depth", kind)]));
+        }
+        assert!(!super::lower::tests_before(&StageIo::None, &target));
+        let words = [
+            0x7E00_02F2u32, // v_mov_b32 v0, 1.0
+            0xF800_180F,
+            0x0000_0000, // exp mrt0, v0, v0, v0, v0 done vm
+            0xBF81_0000,
+        ];
+        let flags_of = |control| {
+            let native = NativeProgram {
+                stage: HwStage::Ps,
+                wave64: false,
+                vgprs: 2,
+                layout: vec![],
+                used: vec![],
+                io: io(control),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let osg1 = container::signature(&target, false);
+            let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+            let c = Container::parse(&bytes).unwrap();
+            let p = crate::ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            let mut out = emit(&c, &native, &p, &st, &io, &res).unwrap();
+            #[cfg(windows)]
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                v.validate(&mut out.dxil).unwrap();
+            }
+            out.dxil
+        };
+        assert_ne!(flags_of(0x1450), flags_of(0x50), "the flag is in the module");
+        assert_eq!(flags_of(0x10), flags_of(0x50), "and nothing else of the state is");
+    }
 
     /// A pixel shader writing SV_StencilRef (channel y of `exp mrtz`).
     /// DXC sets ShaderFlags.StencilRef (bit 11) for a pixel shader whose

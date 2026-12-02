@@ -133,12 +133,16 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
             assert_eq!(u.root, RootType::Table, "{u:?}");
             ud[u.index as usize] = 0;
         }
+        let mut roots = vec![(0, Root::Constants(ud))];
+        if let Some(table) = slot_table(shader, views) {
+            roots.push(table);
+        }
         let words = host
             .dispatch(
                 &root,
                 &pso,
                 &Dispatch {
-                    roots: vec![(0, Root::Constants(ud))],
+                    roots,
                     views,
                     samplers: &samplers,
                     groups: [1, 1, 1],
@@ -148,6 +152,45 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
         out.push((label, words[0].clone()));
     }
     out
+}
+
+/// The host's table by heap slot (`shader::SLOT_STRIDES`) as the host fills
+/// it for `views` at heap indices 0.. (strides and sizes of buffer views),
+/// with its root parameter index, if `shader` reads it. The harness's root
+/// signature lists the user data first, then root views by slot and kind.
+fn slot_table(shader: &HostShader, views: &[View]) -> Option<(u32, Root)> {
+    use super::{SLOT_STRIDES, VIEW_SIZES};
+    if !shader.root_srvs.contains(&SLOT_STRIDES) {
+        return None;
+    }
+    let mut params: Vec<(u8, u8)> = (shader.root_cbvs.iter().map(|&r| (r, 0)))
+        .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+        .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+        .collect();
+    params.sort_unstable();
+    params.dedup();
+    let at = params.iter().position(|&p| p == (SLOT_STRIDES, 1))?;
+    let sizes = VIEW_SIZES as usize / 4;
+    let mut data = vec![0u32; sizes + views.len()];
+    for (slot, view) in views.iter().enumerate() {
+        let (stride, bytes) = match view {
+            View::Buffer { data, stride } => (
+                match *stride {
+                    Stride::Raw => 1,
+                    Stride::Typed => 16,
+                    Stride::Structured(n) | Stride::Format(_, n) => n,
+                },
+                4 * data.len() as u32,
+            ),
+            &View::RawUav(dwords) => (1, 4 * dwords),
+            &View::HalfUav(n) => (8, 8 * n),
+            View::Cbv(data) => (0, 4 * data.len() as u32),
+            _ => (0, 0),
+        };
+        data[slot] = stride;
+        data[sizes + slot] = bytes;
+    }
+    Some((1 + at as u32, Root::View { srv: true, data }))
 }
 
 /// The red channel each lane sampled from two 1x1 textures, red 1.0 at

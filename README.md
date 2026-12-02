@@ -161,6 +161,18 @@ the fixes of DoubleGhosty/cool_fox#10). `--low-memory` is for 16 GB PCs and inte
 GPUs: the Series S profile and the residency budgets. Tested so far only on one
 Ryzen 5 5600G (Vega 7, 15 GB RAM), without the title running yet.
 
+## ReVIctory merged in (2026-12-02)
+
+[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory) started from
+this tree at `4eb6cfd` and went on for the RX 9070 XT (RDNA 4): FSR 3.1/4 upscaling
+and frame generation, the F1 overlay and launcher, a VRAM policy, a unified BVH
+arena pool, many translator fixes. Its history is merged here whole, with this
+branch's Linux, Wine and Vega work kept where both changed the same code (the
+batched argument clamps keep their root signatures made in code, and the memory
+checks count both memory groups on an integrated GPU). Its own README, with its
+switches and measurements (on an RX 9070 XT, not here), is
+[docs/README-revictory.md](docs/README-revictory.md).
+
 ## What is different here
 
 In short; the reasons and the measurements are in [docs/findings.md](docs/findings.md).
@@ -202,6 +214,8 @@ commits taken from elsewhere name the commit and its author.
   every view of a page (with Spexivus, joroyt and tightfall), and Joshua Odom's
   reads into title memory.
 - **Geckomacabre** and **cxy0072019-sketch**: the texture read-back.
+- **[ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory)** (zeex64
+  and its contributors): merged whole, see above.
 - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same
   title behaves under another layer; no code of it is here.
 - This fork's changes were made with [Claude Code](https://claude.com/claude-code).

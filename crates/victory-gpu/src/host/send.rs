@@ -110,6 +110,8 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    /// When its submission came back (`crate::host::now_ms`).
+    used: u64,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -165,16 +167,34 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         buffer,
         data: data as usize,
         size,
+        used: 0,
     })
 }
 
 /// The submission has run.
-pub(super) fn give_back(memory: Memory) {
+pub(super) fn give_back(mut memory: Memory) {
+    memory.used = super::now_ms();
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
     while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
         spare.remove(0);
+    }
+}
+
+/// Lets go of memory no submission used for a while, past 64 MB of it
+/// (`crate::vram::trim_idle`): a submission that sends more than 256 MB leaves
+/// a buffer of 512 MB behind, kept for the run before.
+pub(super) fn trim() {
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = super::now_ms();
+    let things: Vec<(u64, u64)> = spare.iter().map(|m| (m.size, now.saturating_sub(m.used))).collect();
+    let mut go = crate::vram::idle_beyond(&things, 64 << 20);
+    go.sort_unstable_by_key(|&i| std::cmp::Reverse(i));
+    for i in go {
+        // (Not in use: its submission ran.)
+        let gone = spare.remove(i);
+        crate::vram::TRIMMED[usize::from(!on_card())].fetch_add(gone.size, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -284,25 +304,41 @@ impl Own {
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
-        let (mut first, mut last) = (Vec::new(), Vec::new());
+        // Multiple chunks of a reserved arena share one underlying `ID3D12Resource`,
+        // so track transitions per unique resource pointer to avoid duplicate barriers.
+        let mut by_buf: Vec<(*mut std::ffi::c_void, &ID3D12Resource, bool, bool, bool)> = Vec::new();
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+            let card_off = shadow.card_offset();
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
+                unsafe { list.CopyBufferRegion(&shadow.buffer, card_off + a as u64, source, from, n as u64) };
             }
-            let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
-            if copy.pairs.1 > 0 {
+            let has_dest = looked(shadow) || !copy.runs.is_empty();
+            let has_pairs = copy.pairs.1 > 0;
+            let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some())
+                && (!copy.runs.is_empty() || has_pairs);
+            let raw = shadow.buffer.as_raw();
+            if let Some(entry) = by_buf.iter_mut().find(|e| e.0 == raw) {
+                entry.2 |= has_dest;
+                entry.3 |= has_pairs;
+                entry.4 |= hashed;
+            } else {
+                by_buf.push((raw, &shadow.buffer, has_dest, has_pairs, hashed));
+            }
+        }
+        let (mut first, mut last) = (Vec::new(), Vec::new());
+        for &(_, buffer, has_dest, has_pairs, hashed) in &by_buf {
+            let mut state = has_dest.then_some(dest);
+            if has_pairs {
                 if let Some(was) = state {
-                    first.push(transition(&shadow.buffer, was, write));
+                    first.push(transition(buffer, was, write));
                 }
                 state = Some(write);
             }
-            let hashed = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
             if let Some(was) = state
                 && hashed
-                && (!copy.runs.is_empty() || copy.pairs.1 > 0)
             {
-                last.push(transition(&shadow.buffer, was, read));
+                last.push(transition(buffer, was, read));
             }
         }
         // SAFETY: the caller's; live objects.
@@ -317,7 +353,7 @@ impl Own {
                 list.SetPipelineState(&pass.pso);
                 list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
                 for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
-                    list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(2, shadow.buffer.GetGPUVirtualAddress() + shadow.card_offset());
                     const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
                     let (at, words) = copy.pairs;
                     let mut done = 0;

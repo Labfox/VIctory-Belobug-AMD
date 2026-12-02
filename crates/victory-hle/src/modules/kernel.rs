@@ -9,6 +9,8 @@
 
 use std::ffi::{CStr, c_char, c_void};
 
+use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
+
 use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
 
 /// `GetModuleHandleW(NULL)` must return the title's image, not our exe;
@@ -434,6 +436,42 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
 
+/// The title names the console's processors a thread runs on: noted, and the
+/// thread runs on any of the PC's (`victory_gpu`, `VICTORY_TITLE_FREE`).
+pub extern "system" fn SetThreadGroupAffinity(
+    thread: *mut c_void,
+    affinity: *const GROUP_AFFINITY,
+    previous: *mut GROUP_AFFINITY,
+) -> i32 {
+    if affinity.is_null() {
+        return 0;
+    }
+    // SAFETY: the title passes a whole record.
+    let named = unsafe { affinity.read_unaligned() };
+    let Some(before) = victory_gpu::title_names_processors(thread, named) else {
+        return 0;
+    };
+    if !previous.is_null() {
+        // SAFETY: the title's record to fill in.
+        unsafe { previous.write_unaligned(before) };
+    }
+    1
+}
+
+/// What the title named, if it did ([`SetThreadGroupAffinity`]); else the
+/// system's answer.
+pub extern "system" fn GetThreadGroupAffinity(thread: *mut c_void, affinity: *mut GROUP_AFFINITY) -> i32 {
+    match victory_gpu::title_named_processors(thread) {
+        Some(named) if !affinity.is_null() => {
+            // SAFETY: the title's record to fill in.
+            unsafe { affinity.write_unaligned(named) };
+            1
+        }
+        // SAFETY: the title's thread and record.
+        _ => unsafe { windows_sys::Win32::System::Threading::GetThreadGroupAffinity(thread, affinity) },
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -442,6 +480,7 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
             "api-ms-win-core-processthreads-*",
+            "api-ms-win-core-processtopology-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
@@ -469,6 +508,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(GetThreadGroupAffinity),
         ],
     }
 }

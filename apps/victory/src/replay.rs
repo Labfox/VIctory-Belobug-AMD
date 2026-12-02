@@ -71,6 +71,53 @@ pub(crate) struct Replay {
     /// One ExecuteCommandLists for the whole frame.
     #[arg(long)]
     one_submit: bool,
+    /// Submissions with no copies of what the CPU wrote before them joined to
+    /// the one before, with a full wait between (VICTORY_JOIN_SEND).
+    #[arg(long)]
+    join_quiet: bool,
+    /// 1: the copies of what the CPU wrote in the call of the submission
+    /// after them; more: so many submissions in one call, a full wait
+    /// between two (VICTORY_JOIN_SEND with VICTORY_JOIN_PARTS).
+    #[arg(long, default_value_t = 0)]
+    join_parts: u32,
+    /// Leave out the clamp passes wide batches would join to the one before
+    /// (VICTORY_INDIRECT_BATCH_WIDE); what they bound is kept from a first run.
+    #[arg(long)]
+    join_clamps: bool,
+    /// The batched clamps run by this build's pass of one group
+    /// (VICTORY_CLAMP_SCAN).
+    #[arg(long)]
+    clamp_scan: bool,
+    /// Join the clamps' barrier calls to the call right before them
+    /// (VICTORY_JOIN_CLAMP_BARRIERS).
+    #[arg(long)]
+    merge_clamp_barriers: bool,
+    /// The reflections' stand-in (VICTORY_REFLECT_STANDIN) after each
+    /// CS_TemporalResolve2_Opaque: <share>[,<most>[,<least>[,<outdoors>[,<skylit>]]]]
+    /// (most 2, least 0; outdoors 1: views with sky or the title's own light out
+    /// of doors keep the title's, 0: only by the title's own light, as when
+    /// looking down, -1: none; skylit 1: either only where the title's own light
+    /// is the sky's, VICTORY_REFLECT_SKYLIT, 0: as before), with the stand-in's
+    /// cells and points of a capture recorded with VICTORY_AMBIENT=<share> (the
+    /// title's own light needs --ambient)
+    #[arg(long, value_name = "SHARE[,MOST[,LEAST[,OUTDOORS[,SKYLIT]]]]")]
+    reflect: Option<String>,
+    /// The indirect light's stand-in of the capture reads the depth this many
+    /// dwords into the title's table of root parameter 0 (688: the depth plane)
+    #[arg(long, value_name = "DWORDS")]
+    ambient_depth: Option<u32>,
+    /// This build's stand-in for the diffuse light in place of the one the
+    /// capture has: `recorded` (its share as recorded) or the estimate's
+    /// share (small: a view whose estimate fell, as when looking down at the
+    /// road; 0: the title's own light); `,old`: the capture's own passes with
+    /// that share; `,light=<light>`: a bright region of that light (1 % of
+    /// the screen, right of the middle) added to what the stand-in sees, as a
+    /// sign coming into view; `,before`: the estimate as before it was made
+    /// robust to bright regions. The report gives the title's own light and
+    /// the fill light it found
+    #[arg(long, value_name = "SHARE|recorded[,old][,light=L][,before]")]
+    ambient: Option<String>,
+
     /// Let copies of what the CPU wrote also overwrite what the card wrote in
     /// the replay (as the recorded commands say).
     #[arg(long)]
@@ -91,6 +138,13 @@ pub(crate) struct Replay {
     /// The system's breadcrumbs after every command (VICTORY_D3D12_DRED=light).
     #[arg(long)]
     breadcrumbs: bool,
+    /// Put bytes over a buffer wherever the capture's copies bring them (its
+    /// contents at the start and what the CPU wrote between submissions):
+    /// `<resource>:<offset>:<bytes>`, offset and bytes in hexadecimal, the
+    /// bytes in memory order (`3c00` is the half 0x003c); `*<n>` after the
+    /// bytes repeats them (repeatable).
+    #[arg(long)]
+    poke: Vec<String>,
     /// Run only these lists, by their place in the frame (`3..7`, or `5`);
     /// of the others only barriers.
     #[arg(long)]
@@ -115,6 +169,12 @@ pub(crate) struct Replay {
     /// `<resource>:<offset>:<bytes>` (hexadecimal; repeatable).
     #[arg(long)]
     watch: Vec<String>,
+    /// With --watch: the copies of what the CPU wrote are merged as in a
+    /// plain run (words the card wrote in this run kept), not run as
+    /// recorded: what the frame's draws read in a run that draws its
+    /// picture.
+    #[arg(long)]
+    watch_merged: bool,
     /// With --diverge-picture and one list in --lists: its commands (`0..900`)
     /// and how many are stepped over at a time.
     #[arg(long)]
@@ -155,6 +215,11 @@ pub(crate) struct Replay {
     /// With --flow: heap slots shown from each place named.
     #[arg(long, default_value_t = 40)]
     flow_slots: u32,
+    /// With --flow: these heap slots (of the view heap), as each list's
+    /// submission has them, at the list's start (`1,2,3`): views shaders
+    /// pick by an index they read, which no table names.
+    #[arg(long, value_delimiter = ',')]
+    flow_at: Vec<u32>,
     /// Run the frame once and save textures as pictures in this folder, with
     /// what values they hold (see --texture, --until).
     #[arg(long)]
@@ -217,6 +282,17 @@ pub(crate) struct Replay {
     /// Use the D3D12 debug layer (slow).
     #[arg(long)]
     debug_layer: bool,
+    /// Only make the frame's objects and put their contents back (copies
+    /// alone): a first step that runs none of the title's commands.
+    #[arg(long)]
+    load_only: bool,
+    /// Only write `names.txt` in the capture: the program name of each of
+    /// the title's shaders the frame runs, and whether it traces rays, from
+    /// the containers in this file (the cache's
+    /// `pipelines\known-shaders.bin`). Reports then name pipelines by them,
+    /// and `--skip-shader` takes them.
+    #[arg(long)]
+    names: Option<PathBuf>,
 }
 
 /// `3..7` (both included) or `5`.
@@ -227,10 +303,73 @@ fn range(text: &str) -> Option<(u32, u32)> {
     }
 }
 
+/// `--reflect`: the share, the most (2), the least (0) and what says the view
+/// is out of doors (1: sky in it or the title's own light; 0: only the
+/// latter, as when looking down; -1: nothing), and whether that counts only
+/// where the title's own light is the sky's (1; 0: as before the sky-lit test).
+fn reflect_set(text: &str) -> Result<[f32; 5]> {
+    let mut set = [1.0, 2.0, 0.0, 1.0, 1.0];
+    for (i, (to, part)) in set.iter_mut().zip(text.split(',')).enumerate() {
+        *to = part
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && (*v >= 0.0 || i == 3))
+            .with_context(|| format!("--reflect {text}"))?;
+    }
+    Ok(set)
+}
+
+/// `--ambient`: `recorded` (the share as recorded) or the estimate's share,
+/// then `old` (the capture's own passes), `light=<light>` (a bright region)
+/// or `before` (the estimate's rule before it was made robust to bright
+/// regions), by commas.
+fn ambient_set(text: &str) -> Result<play::AmbientEdit> {
+    let bad = || anyhow::anyhow!("--ambient {text}");
+    let number = |t: &str| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0);
+    let mut parts = text.split(',').map(str::trim);
+    let mut edit = play::AmbientEdit::default();
+    match parts.next() {
+        Some("recorded") => {}
+        Some(share) => edit.level = Some(number(share).ok_or_else(bad)?),
+        None => return Err(bad()),
+    }
+    for part in parts {
+        match part {
+            "old" => edit.old = true,
+            "before" => edit.before = true,
+            _ => edit.light = part.strip_prefix("light=").and_then(number).ok_or_else(bad)?,
+        }
+    }
+    Ok(edit)
+}
+
 /// Two numbers with `by` between them.
 fn pair(text: &str, by: char) -> Option<(u32, u32)> {
     let (a, b) = text.split_once(by)?;
     Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+}
+
+/// `--poke <resource>:<offset>:<bytes>[*<n>]` (offset and bytes in
+/// hexadecimal, bytes in memory order).
+fn poke(text: &str) -> Option<play::Poke> {
+    let mut parts = text.splitn(3, ':');
+    let res = parts.next()?.trim().trim_start_matches('#').parse().ok()?;
+    let at = u64::from_str_radix(parts.next()?.trim().trim_start_matches("0x"), 16).ok()?;
+    let rest = parts.next()?;
+    let (hex, times) = match rest.split_once('*') {
+        Some((hex, n)) => (hex, n.trim().parse::<usize>().ok()?),
+        None => (rest, 1),
+    };
+    let hex = hex.trim();
+    if hex.is_empty() || hex.len() % 2 != 0 {
+        return None;
+    }
+    let one: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+        .collect::<Option<_>>()?;
+    Some(play::Poke { res, at, bytes: one.repeat(times) })
 }
 
 pub(crate) fn run(r: Replay) -> Result<()> {
@@ -246,7 +385,10 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     }
     if let Some(text) = &r.flow {
         let lists = range(text).with_context(|| format!("--flow {text}"))?;
-        return play::look::flow(&r.folder, lists, r.flow_draws, r.flow_slots, &mut |line| println!("{line}"));
+        return play::look::flow(&r.folder, lists, r.flow_draws, r.flow_slots, &r.flow_at, &mut |line| println!("{line}"));
+    }
+    if let Some(known) = &r.names {
+        return names(&r.folder, known);
     }
     if let Some(into) = &r.retranslate {
         return retranslate(&r.folder, into, r.view_limit, r.raw_views);
@@ -284,6 +426,15 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         batch_clamps: r.batch_clamps,
         skip_hash_passes: r.skip_hash_passes,
         one_submit: r.one_submit,
+        join_quiet: r.join_quiet,
+        join_parts: r.join_parts,
+        join_clamps: r.join_clamps,
+        clamp_scan: r.clamp_scan,
+        merge_clamp_barriers: r.merge_clamp_barriers,
+        reflect: r.reflect.as_deref().map(reflect_set).transpose()?,
+        ambient_depth: r.ambient_depth,
+        ambient: r.ambient.as_deref().map(ambient_set).transpose()?,
+
         merge: !r.no_merge,
         wait_all: r.wait_all,
         wait_lists: r.wait_lists,
@@ -297,7 +448,19 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         compare: r.compare,
         debug: r.debug_layer,
         breadcrumbs: r.breadcrumbs,
+        pokes: r
+            .poke
+            .iter()
+            .map(|text| poke(text).with_context(|| format!("--poke {text}: not <resource>:<offset>:<bytes>[*<n>]")))
+            .collect::<Result<_>>()?,
     };
+    if r.load_only {
+        let player = play::Player::load(&r.folder, &options)?;
+        for n in player.notes() {
+            println!("{n}");
+        }
+        return Ok(());
+    }
     if let Some(text) = &r.slots {
         let (list, command) = text
             .split_once(':')
@@ -404,6 +567,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
             lists,
             roots: r.roots,
             wait_all: options.wait_all,
+            merged: r.watch_merged,
             options: options.clone(),
         };
         let mut player = play::Player::load(&r.folder, &options)?;
@@ -433,6 +597,89 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     Ok(())
 }
 
+/// Writes the capture's `names.txt` from the containers of a
+/// `known-shaders.bin` (entries of a stage byte, a 32-byte hash, a length
+/// and the container).
+fn names(folder: &std::path::Path, known: &std::path::Path) -> Result<()> {
+    let wanted: std::collections::HashMap<String, String> =
+        play::title_shaders(folder)?.into_iter().map(|(stage, hash)| (hash, stage)).collect();
+    let bytes = std::fs::read(known).with_context(|| format!("{}", known.display()))?;
+    let mut lines = std::collections::BTreeMap::new();
+    let mut at = 0usize;
+    while let Some(head) = bytes.get(at..at + 37) {
+        let size = u32::from_le_bytes([head[33], head[34], head[35], head[36]]) as usize;
+        let Some(container) = bytes.get(at + 37..at + 37 + size) else { break };
+        at += 37 + size;
+        let hash = blake3::hash(container).to_hex()[..16].to_owned();
+        if let Some(stage) = wanted.get(&hash) {
+            let traces = if traces_rays(container) { " traces" } else { "" };
+            lines.insert(hash.clone(), format!("{hash} {stage} {}{traces}", program_name(container)));
+        }
+    }
+    // The others (the title's mesh programs are not in that file) from the
+    // title's files, as `--retranslate` finds them.
+    if lines.len() < wanted.len() {
+        println!("{} of {} shaders are looked for in the title's files", wanted.len() - lines.len(), wanted.len());
+        for root in crate::default_paths(Vec::new()).unwrap_or_default() {
+            for entry in walkdir::WalkDir::new(root).into_iter().filter_map(std::result::Result::ok) {
+                let size = entry.metadata().map_or(0, |m| m.len());
+                if lines.len() == wanted.len() || !entry.file_type().is_file() || size > crate::shader::MAX_FILE {
+                    continue;
+                }
+                let Ok(data) = std::fs::read(entry.path()) else { continue };
+                for source in crate::shader::sources(&data) {
+                    let Some(bytes) = source.bytes() else { continue };
+                    let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+                    if let Some(stage) = wanted.get(&hash)
+                        && !lines.contains_key(&hash)
+                    {
+                        let traces = if traces_rays(&bytes) { " traces" } else { "" };
+                        lines.insert(hash.clone(), format!("{hash} {stage} {}{traces}", program_name(&bytes)));
+                    }
+                }
+            }
+        }
+    }
+    let path = play::find(folder)?.join("names.txt");
+    let text: Vec<&String> = lines.values().collect();
+    std::fs::write(&path, text.iter().map(|l| format!("{l}\n")).collect::<String>())?;
+    println!(
+        "{} of {} shaders named, {} trace rays: {}",
+        lines.len(),
+        wanted.len(),
+        lines.values().filter(|l| l.ends_with(" traces")).count(),
+        path.display()
+    );
+    Ok(())
+}
+
+/// The program's name in its container (`CS_Name_1234abcd_Wrapped`, without
+/// the hash and the end), or `unnamed`.
+fn program_name(container: &[u8]) -> String {
+    for run in container.split(|b| !(b.is_ascii_alphanumeric() || *b == b'_')) {
+        if run.len() > 8 && run.ends_with(b"_Wrapped") {
+            let text = String::from_utf8_lossy(&run[..run.len() - 8]).into_owned();
+            // (The 8 hexadecimal digits before the end are a hash.)
+            return match text.rsplit_once('_') {
+                Some((name, hash)) if hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => name.to_owned(),
+                _ => text,
+            };
+        }
+    }
+    "unnamed".to_owned()
+}
+
+/// Whether a program of the container runs the ray-tracing node test.
+fn traces_rays(container: &[u8]) -> bool {
+    let Ok(c) = victory_shader::Container::parse(container) else { return false };
+    let Some(part) = c.part(victory_shader::FourCC::DXIL) else { return false };
+    let Ok(programs) = victory_shader::native_programs(part.data) else { return false };
+    programs.iter().any(|p| {
+        victory_shader::gfx10::decode(&p.code)
+            .is_ok_and(|all| all.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))))
+    })
+}
+
 /// Translates the capture's shaders into `into`.
 fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32, raw_views: u32) -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -445,7 +692,11 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         .map(|w| w.1.as_str())
         .filter(|h| !kept.join(format!("{h}.cdxil")).exists())
         .collect();
-    if !missing.is_empty() {
+    // `VICTORY_RETRANSLATE_KEPT=1`: only the containers kept beside the
+    // capture (a second translation with other switches; the title's files
+    // are not read again for the few that are in none of them).
+    let kept_only = std::env::var_os("VICTORY_RETRANSLATE_KEPT").is_some_and(|v| v == "1");
+    if !missing.is_empty() && !kept_only {
         println!("{} of {} containers are looked for in the title's files", missing.len(), wanted.len());
         for root in crate::default_paths(Vec::new())? {
             for entry in walkdir::WalkDir::new(root).into_iter().filter_map(std::result::Result::ok) {
@@ -503,5 +754,24 @@ mod tests {
         assert_eq!(super::pair("12,7", ','), Some((12, 7)));
         assert_eq!(super::pair("12", ','), None);
         assert_eq!(super::range("1..x"), None);
+    }
+
+    #[test]
+    fn program_names() {
+        assert_eq!(super::program_name(b"\0\x01CS_TraceRays_Mixed_a911b49c_Wrapped\0"), "CS_TraceRays_Mixed");
+        assert_eq!(super::program_name(b"x PS_Clear_Wrapped y"), "PS_Clear");
+        assert_eq!(super::program_name(b"nothing here"), "unnamed");
+        assert!(!super::traces_rays(b"not a container"));
+    }
+
+    #[test]
+    fn pokes() {
+        use super::play::Poke;
+        let p = super::poke("56405:1a:003c*3").unwrap();
+        assert_eq!(p, Poke { res: 56405, at: 0x1a, bytes: vec![0, 0x3c, 0, 0x3c, 0, 0x3c] });
+        assert_eq!(super::poke("#7:0x10:ff").unwrap(), Poke { res: 7, at: 0x10, bytes: vec![0xff] });
+        assert_eq!(super::poke("7:10:f"), None, "half a byte");
+        assert_eq!(super::poke("7:10"), None, "no bytes");
+        assert_eq!(super::poke("x:10:ff"), None);
     }
 }

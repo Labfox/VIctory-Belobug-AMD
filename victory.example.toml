@@ -7,14 +7,17 @@
 # Your own dump of the title.     env: VICTORY_GAME_DIR
 game_dir = 'D:\victory-data\game'
 
-# PC FSR 4.1.2 upscaler for -Fsr4K.   env: VICTORY_FIDELITYFX_DIR
-# fidelityfx_dir = 'D:\victory-data\fidelityfx-4.1.2'
+# AMD's PC FidelityFX upscaler for -Fsr3 / -Fsr4K: the folder holding
+# amd_fidelityfx_upscaler_dx12.dll from the FidelityFX SDK's
+# Kits\FidelityFX\signedbin (2.4.0 holds FSR 3.1 and 4).   env: VICTORY_FIDELITYFX_DIR
+# For -FrameGen it also holds amd_fidelityfx_framegeneration_dx12.dll from there.
+# fidelityfx_dir = 'C:\victory-data\fidelityfx-2.4.0'
 
-# Derived data. Default: %LOCALAPPDATA%\victory\cache.   env: VICTORY_CACHE_DIR
+# Derived data. Default: %LOCALAPPDATA%\revictory\cache.   env: VICTORY_CACHE_DIR
 # cache_dir = 'D:\victory-data\cache'
 
 # What titles save (persistent local storage), kept apart from the cache.
-# Default: %LOCALAPPDATA%\victory\data.   env: VICTORY_DATA_DIR
+# Default: %LOCALAPPDATA%\revictory\data.   env: VICTORY_DATA_DIR
 # data_dir = 'D:\victory-data\data'
 
 # Other Xbox Series titles used to test platform-level code.
