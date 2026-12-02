@@ -127,6 +127,8 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_BOUNDS",
             "VICTORY_CUBE_ARRAYS",
             "VICTORY_F32_DENORM",
+            "VICTORY_LDS_BOUNDS",
+            "VICTORY_LDS_BOUNDS_EXEMPT",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -183,7 +185,7 @@ pub fn translation_hex() -> String {
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = translate_one;
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, true)?,
         None => translate(container)?,
@@ -195,7 +197,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = translate_one;
     // A diagnostic (`VICTORY_ZERO_MIP_LOADS=<hash>,…`): the programs named
     // read zeros from every level they load (the title's culling programs:
     // nothing in front of anything in their depth pyramid). Translated
@@ -211,6 +213,49 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
         None => translate(container),
     }
+}
+
+/// The translation of `container` (a miss of the cache), its LDS accesses
+/// unbounded if it is one of [`lds_exempt`]'s.
+fn translate_one(container: &[u8]) -> Result<HostShader, String> {
+    victory_shader::emit::with_lds_unbounded(lds_exempt(container), || victory_shader::emit::translate(container))
+        .map_err(|e| e.to_string())
+}
+
+/// The programs that use group-shared memory past the size their header
+/// gives: the face network's operations (matrix and dot products,
+/// reductions) and the two programs that rebuild a face's normals from its
+/// blend shapes. Held to that size (`VICTORY_LDS_BOUNDS`, on) their results
+/// were zeros, and of a cutscene's faces only the eyes and teeth were drawn.
+/// Named as the log names shaders. The list is trustno1-coder/VIctory-NVIDIA
+/// 9eb44fa6 (Victorywillbeours222), as ProjectLeonida/mandy 804280d80 has it
+/// (GPL-3.0).
+const FACE_PROGRAMS: [&str; 25] = [
+    "38a65783327c30b6", "60c4f9d76c3aed89", "3eed5349508763fb", "25c0eac2493ca478",
+    "f8425d3c03df62a0", "44679bc29abcf17a", "d603b4c3b6505026", "3931481a3e2ff49f",
+    "7031554d409c394f", "e72489e94f2e167a", "e52a6557e730c889", "c41ee78453b1eed8",
+    "fcbb2e25040a325b", "24a83bd1f400880f", "6b1ec09dad51d662", "95efe597345a9e17",
+    "e45172602f6280b6", "0709e8356abd9082", "e4576c6eca0f8ce3", "6831220e1ed5878f",
+    "433e7b2c5496ceea", "7de0f9db96ddd295", "3d65925d7cd4a39a", "7ae4af7c4309b836",
+    "e4a7e088c7780ce8",
+];
+
+/// Whether `container`'s LDS accesses are taken as in bounds:
+/// `VICTORY_LDS_BOUNDS_EXEMPT=<hash>,<hash>` names the programs (16 hex
+/// digits as the log names shaders); unset, [`FACE_PROGRAMS`]; `0` or
+/// empty, none. (Part of the cache's build key, as `VICTORY_LDS_BOUNDS` is.)
+fn lds_exempt(container: &[u8]) -> bool {
+    static NAMED: OnceLock<Vec<String>> = OnceLock::new();
+    let named = NAMED.get_or_init(|| match std::env::var("VICTORY_LDS_BOUNDS_EXEMPT") {
+        Err(_) => FACE_PROGRAMS.iter().map(|h| (*h).to_owned()).collect(),
+        Ok(v) if v.trim() == "0" => Vec::new(),
+        Ok(v) => v.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect(),
+    });
+    if named.is_empty() || !victory_shader::emit::lds_bounds() {
+        return false;
+    }
+    let hash = blake3::hash(container).to_hex();
+    named.iter().any(|h| hash.starts_with(h.as_str()))
 }
 
 /// The cache entry's converter: the build and the container in, the

@@ -75,6 +75,7 @@ describe which lighting paths run and the remaining rendering issues.
 | `VICTORY_LOD_SCALE=0.35` | How far detailed models reach: 1.0 (the title's) is 1,000 m, 0.1 is 145 m. 0.05 to 1.0; fewer draws, more pop-in |
 | `VICTORY_SMALL_CULL=2.5` | Small objects go sooner the higher it is (the title's 1.0; 0.25 to 16) |
 | `VICTORY_VEHICLE_LOD_BIAS=0.5` | Simpler distant vehicles the higher it is (the title's 0.0; -2 to 4) |
+| `VICTORY_LDS_BOUNDS=0` | Console programs' group-shared memory accesses unbounded, as before. By default an access past a program's own allocation reads 0 and drops a write, as on the console; the face programs that need more (`VICTORY_LDS_BOUNDS_EXEMPT`, unset: their 25 hashes) stay unbounded |
 | `VICTORY_MOTION_BLUR=1` | The title's own motion blur. Left out by default: it blurs by one frame's movement, so below 30 fps its smears grow and its tiles paste blocks of an older picture on camera turns |
 | `VICTORY_TEXTURE_STORE=1` | Converted textures kept between runs (about 8 ms a frame for now: off) |
 | `VICTORY_KBM_GTA=1` | Optional GTA V PC-style keyboard and mouse mapping on the stand-in pad: `F2` or `` ` `` (`~`) toggles mouse-look and auto-hides the cursor while locked (`Esc`/`P`/focus loss unlocks and restores it), LMB/RMB = RT/LT, MMB/`C` = R3, `Shift` = A, `Space` = X, `R` = B, `F` = Y, `Tab` = LB, `Q` = RB, `Ctrl` = L3, `E` = D-pad Right, `V` = View. Tune with `VICTORY_MOUSE_SENS` (default `1.0`) and `VICTORY_MOUSE_INVERT_Y=1` (or pass via `scripts\play.ps1 -More @{VICTORY_KBM_GTA='1'}`) |

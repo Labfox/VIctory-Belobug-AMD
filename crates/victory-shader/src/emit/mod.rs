@@ -282,6 +282,40 @@ fn zero_mip_loads() -> bool {
     ZERO_MIP_LOADS.get()
 }
 
+/// Whether a console program's LDS operations are bounded by its own
+/// allocation (`Shader::program_lds_dwords`): outside it a read gives 0 and
+/// a write or atomic is dropped, as on the console, so none reaches the
+/// translator's own words after it (the halves' counter, the ticket).
+/// `VICTORY_LDS_BOUNDS=0`: every address taken as in bounds, as before (a
+/// compare and a select fewer per access). After D33T0X/Native-Runtime
+/// 733b7cc and 745db9a, as ProjectLeonida/mandy 21633b328 has it (GPL-3.0).
+pub fn lds_bounds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_BOUNDS").is_none_or(|v| v != "0"))
+}
+
+thread_local! {
+    /// See [`with_lds_unbounded`].
+    static LDS_UNBOUNDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` (a translation, on this thread) with the program's LDS accesses
+/// taken as in bounds if `unbounded`, as with `VICTORY_LDS_BOUNDS=0` for it
+/// alone: the programs that use group-shared memory past the size their
+/// header gives (`victory-gpu`'s `shader_cache`, the face programs).
+pub fn with_lds_unbounded<T>(unbounded: bool, f: impl FnOnce() -> T) -> T {
+    let was = LDS_UNBOUNDED.replace(unbounded);
+    let out = f();
+    LDS_UNBOUNDED.set(was);
+    out
+}
+
+/// Whether the program being translated on this thread has its LDS
+/// accesses bounded ([`lds_bounds`], [`with_lds_unbounded`]).
+fn lds_bounded() -> bool {
+    lds_bounds() && !LDS_UNBOUNDED.get()
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
